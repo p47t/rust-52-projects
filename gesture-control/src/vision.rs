@@ -134,32 +134,49 @@ pub fn detect_mediapipe_handpose(
         opencv::core::AlgorithmHint::ALGO_HINT_DEFAULT,
     )?;
 
-    let mut float_mat = Mat::default();
-    rgb.convert_to(&mut float_mat, CV_32F, 1.0 / 255.0, 0.0)?;
-
-    let blob = float_mat.reshape_nd(1, &[1, 224, 224, 3])?;
-    net.set_input(&blob, "", 1.0, Scalar::default())?;
-
-    let mut out_layers = opencv::core::Vector::<Mat>::new();
-    let out_names = net.get_unconnected_out_layers_names()?;
-    net.forward(&mut out_layers, &out_names)?;
-
-    if out_layers.is_empty() {
-        return Ok(None);
-    }
-
-    let out_mat = out_layers.get(0)?;
-    if (out_mat.rows() * out_mat.cols() * out_mat.channels()) < 63 {
-        return Ok(None);
-    }
-
-    let mut score = 1.0f32;
+    // Double-inference handedness detection (MediaPipe is heavily right-hand biased)
+    // We evaluate both the unflipped and flipped crop. The model will ALWAYS return a higher
+    // Right-Handedness score (Layer 2) for whichever image looks more like a true Right Hand.
     
-    if out_layers.len() > 2 {
-        // Layer 1 is Hand Presence Confidence
-        score = *out_layers.get(1)?.at_2d::<f32>(0, 0)?;
-    }
+    let mut evaluate = |img: &Mat| -> Result<(f32, f32, opencv::core::Vector<Mat>)> {
+        let mut float_mat = Mat::default();
+        img.convert_to(&mut float_mat, CV_32F, 1.0 / 255.0, 0.0)?;
+        let blob = float_mat.reshape_nd(1, &[1, 224, 224, 3])?;
+        net.set_input(&blob, "", 1.0, Scalar::default())?;
+        
+        let mut out_layers = opencv::core::Vector::<Mat>::new();
+        let out_names = net.get_unconnected_out_layers_names()?;
+        net.forward(&mut out_layers, &out_names)?;
+        
+        let mut score = 1.0f32;
+        let mut handedness = 1.0f32;
+        if out_layers.len() > 2 {
+            score = *out_layers.get(1)?.at_2d::<f32>(0, 0)?;
+            handedness = *out_layers.get(2)?.at_2d::<f32>(0, 0)?;
+        }
+        Ok((score, handedness, out_layers))
+    };
 
+    let (score_unflipped, handedness_unflipped, out_unflipped) = evaluate(&rgb)?;
+    
+    let mut rgb_flipped = Mat::default();
+    opencv::core::flip(&rgb, &mut rgb_flipped, 1)?;
+    let (score_flipped, handedness_flipped, out_flipped) = evaluate(&rgb_flipped)?;
+
+    // If the flipped image scores higher as a Right Hand than the unflipped image,
+    // the original image MUST be a Left Hand.
+    let is_left_hand = handedness_flipped > handedness_unflipped;
+    
+    // Use the outputs that correspond to the "Right Hand" interpretation for maximum accuracy,
+    // as the model fits right hands much better than left hands.
+    let (best_out, score) = if is_left_hand {
+        (out_flipped, score_flipped)
+    } else {
+        (out_unflipped, score_unflipped)
+    };
+    
+    let out_mat = best_out.get(0)?;
+    
     let inv_m00 = *inverse_rotation_matrix.at_2d::<f64>(0, 0)?;
     let inv_m01 = *inverse_rotation_matrix.at_2d::<f64>(0, 1)?;
     let inv_m02 = *inverse_rotation_matrix.at_2d::<f64>(0, 2)?;
@@ -169,8 +186,13 @@ pub fn detect_mediapipe_handpose(
 
     let mut keypoints = Vec::with_capacity(21);
     for i in 0..21 {
-        let x_val = *out_mat.at_2d::<f32>(0, (i * 3) as i32)?;
+        let mut x_val = *out_mat.at_2d::<f32>(0, (i * 3) as i32)?;
         let y_val = *out_mat.at_2d::<f32>(0, (i * 3 + 1) as i32)?;
+        
+        // If we used the flipped output, we must mirror the X coordinates back to the original crop
+        if is_left_hand {
+            x_val = 224.0 - x_val;
+        }
 
         let px_crop = (x_val / 224.0) * width;
         let py_crop = (y_val / 224.0) * height;
@@ -186,21 +208,6 @@ pub fn detect_mediapipe_handpose(
             (py_orig as i32).clamp(0, frame.rows() - 1),
         ));
     }
-    // A robust geometric heuristic for handedness:
-    // Assuming the user is facing their palm to the camera (standard for gesture control),
-    // the cross product of the vectors (Wrist -> Index MCP) and (Wrist -> Pinky MCP)
-    // will definitively tell us if it's a left or right hand.
-    let dx1 = keypoints[5].x - keypoints[0].x;
-    let dy1 = keypoints[5].y - keypoints[0].y;
-    let dx2 = keypoints[17].x - keypoints[0].x;
-    let dy2 = keypoints[17].y - keypoints[0].y;
-    
-    // 2D Cross product Z component
-    let cross = dx1 * dy2 - dy1 * dx2;
-    // For a palm facing the camera (unmirrored):
-    // cross > 0 means Pinky is to the right of Index -> Right Hand
-    // cross < 0 means Pinky is to the left of Index -> Left Hand
-    let is_left_hand = cross < 0;
 
     Ok(Some(MediaPipeHandPose { keypoints, score, is_left_hand }))
 }
@@ -736,7 +743,21 @@ mod tests {
             let keypoints = out_layers.get(0)?;
             let thumb_x = *keypoints.at_2d::<f32>(0, 4 * 3)?; // Thumb tip x
             let pinky_x = *keypoints.at_2d::<f32>(0, 20 * 3)?; // Pinky tip x
-            println!("    Thumb X: {:.1}, Pinky X: {:.1}", thumb_x, pinky_x);
+            
+            let wrist_x = *keypoints.at_2d::<f32>(0, 0 * 3)?;
+            let wrist_y = *keypoints.at_2d::<f32>(0, 0 * 3 + 1)?;
+            let index_x = *keypoints.at_2d::<f32>(0, 5 * 3)?;
+            let index_y = *keypoints.at_2d::<f32>(0, 5 * 3 + 1)?;
+            let pinkymcp_x = *keypoints.at_2d::<f32>(0, 17 * 3)?;
+            let pinkymcp_y = *keypoints.at_2d::<f32>(0, 17 * 3 + 1)?;
+            
+            let dx1 = index_x - wrist_x;
+            let dy1 = index_y - wrist_y;
+            let dx2 = pinkymcp_x - wrist_x;
+            let dy2 = pinkymcp_y - wrist_y;
+            let cross = dx1 * dy2 - dy1 * dx2;
+            
+            println!("    Thumb X: {:.1}, Pinky X: {:.1}, Cross: {:.1}", thumb_x, pinky_x, cross);
             
             let layer1 = *out_layers.get(1)?.at_2d::<f32>(0, 0)?;
             let layer2 = *out_layers.get(2)?.at_2d::<f32>(0, 0)?;

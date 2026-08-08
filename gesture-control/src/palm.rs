@@ -118,24 +118,17 @@ pub fn detect_mediapipe_palm(
         return Ok(Vec::new());
     }
     
-    let mut detections = Vec::new();
-
+    let mut raw_detections: Vec<PalmDetection> = Vec::new();
     for idx in indices {
         let best_idx = idx as usize;
         let best_box = boxes.get(best_idx)?;
         let best_score = scores.get(best_idx)?;
         let best_lms = &all_landmarks[best_idx];
         
-        // Compute angle from wrist (lm 0) to middle finger (lm 2)
         let wrist = best_lms[0];
         let middle = best_lms[2];
-        
         let dy = middle.y - wrist.y;
         let dx = middle.x - wrist.x;
-        
-        // In OpenCV Zoo, angle is:
-        // angle = np.arctan2(palm_center_2[1] - palm_center[1], palm_center_2[0] - palm_center[0])
-        // angle_deg = angle * 180 / np.pi
         let angle_rad = dy.atan2(dx);
         let angle_deg = angle_rad.to_degrees() + 90.0;
         
@@ -144,13 +137,32 @@ pub fn detect_mediapipe_palm(
             best_box.y as f32 + best_box.height as f32 / 2.0,
         );
         
-        detections.push(PalmDetection {
+        raw_detections.push(PalmDetection {
             bbox: best_box,
             landmarks: best_lms.clone(),
             score: best_score,
             angle: angle_deg,
             center: palm_center,
         });
+    }
+    
+    // Distance-based suppression (IoU often fails for vastly different sized boxes on the same hand)
+    let mut detections: Vec<PalmDetection> = Vec::new();
+    for det in raw_detections {
+        let mut duplicate = false;
+        for existing in &detections {
+            let dx = existing.center.x - det.center.x;
+            let dy = existing.center.y - det.center.y;
+            let dist = (dx * dx + dy * dy).sqrt();
+            let min_size = existing.bbox.width.min(existing.bbox.height) as f32;
+            if dist < min_size * 0.75 { // If centers are closer than 75% of the box size, it's the same hand
+                duplicate = true;
+                break;
+            }
+        }
+        if !duplicate {
+            detections.push(det);
+        }
     }
     
     Ok(detections)
