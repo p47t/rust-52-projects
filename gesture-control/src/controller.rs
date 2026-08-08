@@ -1,6 +1,6 @@
 use crate::vision::GestureState;
 use anyhow::Result;
-use enigo::{Axis, Button, Coordinate, Direction, Enigo, Key, Keyboard, Mouse, Settings};
+use enigo::{Enigo, Settings};
 use std::sync::mpsc::Receiver;
 
 // Win32 FFI to get monitor resolution dynamically with zero dependencies
@@ -24,13 +24,13 @@ fn get_screen_size() -> (i32, i32) {
 }
 
 pub fn run_controller_loop(rx: Receiver<GestureState>) -> Result<()> {
-    // 1. Initialize Enigo input simulator
-    let mut enigo = Enigo::new(&Settings::default())
+    // 1. Initialize Enigo input simulator (kept for object structure, but disabled execution)
+    let mut _enigo = Enigo::new(&Settings::default())
         .map_err(|e| anyhow::anyhow!("Failed to initialize Enigo: {:?}", e))?;
 
     let (screen_w, screen_h) = get_screen_size();
     println!("Detected screen resolution: {}x{}", screen_w, screen_h);
-    println!("Controller thread active. Ready to process gesture inputs.");
+    println!("Controller thread active. Gesture inputs are currently DISABLED (logging only).");
 
     let mut is_pressed = false;
     let mut last_x = 0.5f32;
@@ -48,7 +48,7 @@ pub fn run_controller_loop(rx: Receiver<GestureState>) -> Result<()> {
             GestureState::Hover { x, y } => {
                 // If left click was active (drag state), release it
                 if is_pressed {
-                    enigo.button(Button::Left, Direction::Release)?;
+                    // _enigo.button(Button::Left, Direction::Release)?;
                     is_pressed = false;
                     println!("Mouse Release");
                 }
@@ -57,17 +57,17 @@ pub fn run_controller_loop(rx: Receiver<GestureState>) -> Result<()> {
                 let target_x = alpha * x + (1.0 - alpha) * last_x;
                 let target_y = alpha * y + (1.0 - alpha) * last_y;
 
-                let px = (target_x * (screen_w as f32)) as i32;
-                let py = (target_y * (screen_h as f32)) as i32;
+                let _px = (target_x * (screen_w as f32)) as i32;
+                let _py = (target_y * (screen_h as f32)) as i32;
 
-                enigo.move_mouse(px, py, Coordinate::Abs)?;
+                // _enigo.move_mouse(px, py, Coordinate::Abs)?;
                 last_x = target_x;
                 last_y = target_y;
             }
             GestureState::Click { x, y } => {
                 // If left click is not active, press it (start drag/click)
                 if !is_pressed {
-                    enigo.button(Button::Left, Direction::Press)?;
+                    // _enigo.button(Button::Left, Direction::Press)?;
                     is_pressed = true;
                     println!("Mouse Press");
                 }
@@ -76,17 +76,17 @@ pub fn run_controller_loop(rx: Receiver<GestureState>) -> Result<()> {
                 let target_x = alpha * x + (1.0 - alpha) * last_x;
                 let target_y = alpha * y + (1.0 - alpha) * last_y;
 
-                let px = (target_x * (screen_w as f32)) as i32;
-                let py = (target_y * (screen_h as f32)) as i32;
+                let _px = (target_x * (screen_w as f32)) as i32;
+                let _py = (target_y * (screen_h as f32)) as i32;
 
-                enigo.move_mouse(px, py, Coordinate::Abs)?;
+                // _enigo.move_mouse(px, py, Coordinate::Abs)?;
                 last_x = target_x;
                 last_y = target_y;
             }
             GestureState::Scroll { dy } => {
                 // Release left click if active
                 if is_pressed {
-                    enigo.button(Button::Left, Direction::Release)?;
+                    // _enigo.button(Button::Left, Direction::Release)?;
                     is_pressed = false;
                     println!("Mouse Release");
                 }
@@ -96,32 +96,32 @@ pub fn run_controller_loop(rx: Receiver<GestureState>) -> Result<()> {
                 let scroll_clicks = scroll_accumulator.trunc() as i32;
                 if scroll_clicks != 0 {
                     // Scroll axis: positive = scroll up, negative = scroll down
-                    enigo.scroll(-scroll_clicks, Axis::Vertical)?;
+                    // _enigo.scroll(-scroll_clicks, Axis::Vertical)?;
                     scroll_accumulator -= scroll_clicks as f32;
                 }
             }
             GestureState::WaveLeft => {
                 // Windows virtual desktop switch left: Ctrl + Win + LeftArrow
                 println!("Triggering: Ctrl + Win + Left");
-                enigo.key(Key::Control, Direction::Press)?;
-                enigo.key(Key::Meta, Direction::Press)?;
-                enigo.key(Key::LeftArrow, Direction::Click)?;
-                enigo.key(Key::Meta, Direction::Release)?;
-                enigo.key(Key::Control, Direction::Release)?;
+                // _enigo.key(Key::Control, Direction::Press)?;
+                // _enigo.key(Key::Meta, Direction::Press)?;
+                // _enigo.key(Key::LeftArrow, Direction::Click)?;
+                // _enigo.key(Key::Meta, Direction::Release)?;
+                // _enigo.key(Key::Control, Direction::Release)?;
             }
             GestureState::WaveRight => {
                 // Windows virtual desktop switch right: Ctrl + Win + RightArrow
                 println!("Triggering: Ctrl + Win + Right");
-                enigo.key(Key::Control, Direction::Press)?;
-                enigo.key(Key::Meta, Direction::Press)?;
-                enigo.key(Key::RightArrow, Direction::Click)?;
-                enigo.key(Key::Meta, Direction::Release)?;
-                enigo.key(Key::Control, Direction::Release)?;
+                // _enigo.key(Key::Control, Direction::Press)?;
+                // _enigo.key(Key::Meta, Direction::Press)?;
+                // _enigo.key(Key::RightArrow, Direction::Click)?;
+                // _enigo.key(Key::Meta, Direction::Release)?;
+                // _enigo.key(Key::Control, Direction::Release)?;
             }
             GestureState::Idle => {
                 // Hand lost: release click if active
                 if is_pressed {
-                    enigo.button(Button::Left, Direction::Release)?;
+                    // _enigo.button(Button::Left, Direction::Release)?;
                     is_pressed = false;
                     println!("Hand lost -> Mouse Release");
                 }

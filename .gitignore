@@ -11,3 +11,16 @@ screenshot_*.png
 /.antigravitycli
 self-extracting/test
 
+
+# Generated OpenCV documentation copies in vendored local patches.
+**/opencv-rust-patch/docs/core.rs
+**/opencv-rust-patch/docs/sys.rs
+**/opencv-rust-patch/docs/types.rs
+
+# Local face-mosaic render and downloaded test fixtures.
+/face-mosaic/output.mp4
+/face-mosaic/tests/*.tgz
+/face-mosaic/tests/*.tar.gz
+
+# Claude worktree metadata may occur below an individual project directory.
+**/.claude/

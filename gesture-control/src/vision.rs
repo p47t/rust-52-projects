@@ -1,7 +1,7 @@
 use anyhow::{bail, Result};
 use opencv::{
-    core::{Mat, Point, Rect, Scalar, Size, CV_32F, CV_8UC1},
-    highgui, imgproc,
+    core::{Mat, Point, Rect, Scalar, Size, CV_32F},
+    dnn, highgui, imgproc,
     prelude::*,
     videoio,
 };
@@ -18,149 +18,211 @@ pub enum GestureState {
     Idle,
 }
 
-/// Helper to calculate Euclidean distance between two points
-fn distance(p1: Point, p2: Point) -> f32 {
-    (((p1.x - p2.x) as f32).powi(2) + ((p1.y - p2.y) as f32).powi(2)).sqrt()
+
+pub struct MediaPipeHandPose {
+    pub keypoints: Vec<Point>,
+    pub score: f32,
 }
 
-/// Computes the area of a 2D contour using the Shoelace formula (Green's theorem).
-fn calculate_contour_area(contour: &[Point]) -> f64 {
-    let n = contour.len();
-    if n < 3 {
-        return 0.0;
-    }
-    let mut area = 0.0;
-    for i in 0..n {
-        let p1 = contour[i];
-        let p2 = contour[(i + 1) % n];
-        area += (p1.x as f64) * (p2.y as f64) - (p2.x as f64) * (p1.y as f64);
-    }
-    area.abs() / 2.0
-}
+/// Detects 21 3D Hand Landmarks on a cropped Hand ROI using OpenCV Zoo MediaPipe ONNX Neural Model
+pub fn detect_mediapipe_handpose(
+    net: &mut dnn::Net,
+    frame: &Mat,
+    palm: &crate::palm::PalmDetection,
+) -> Result<Option<MediaPipeHandPose>> {
+    let wrist = palm.landmarks[0];
+    let middle = palm.landmarks[2];
 
-/// Computes the indices of the convex hull vertices of a contour using Andrew's Monotone Chain algorithm.
-fn calculate_convex_hull_indices(points: &[Point]) -> Vec<usize> {
-    let n = points.len();
-    if n < 3 {
-        return (0..n).collect();
+    let dx = wrist.x - middle.x;
+    let dy = wrist.y - middle.y;
+    let dist = (dx * dx + dy * dy).sqrt();
+    let half_width = dist * 1.56;
+    let half_height = half_width;
+    let width = half_width * 2.0;
+    let height = half_height * 2.0;
+
+    let palm_center = opencv::core::Point2f::new(
+        wrist.x + (middle.x - wrist.x) / 2.0,
+        wrist.y + (middle.y - wrist.y) / 2.0,
+    );
+
+    let pt0 = opencv::core::Point2f::new(palm_center.x - half_width, palm_center.y - half_height);
+    let pt1 = opencv::core::Point2f::new(palm_center.x + half_width, palm_center.y + half_height);
+
+    // Create rotation matrix manually
+    let angle_rad = (palm.angle as f64) * std::f64::consts::PI / 180.0;
+    let alpha = angle_rad.cos();
+    let beta = angle_rad.sin();
+    
+    let mut rotation_matrix = Mat::new_rows_cols_with_default(2, 3, opencv::core::CV_64F, Scalar::all(0.0))?;
+    *rotation_matrix.at_2d_mut::<f64>(0, 0)? = alpha;
+    *rotation_matrix.at_2d_mut::<f64>(0, 1)? = beta;
+    *rotation_matrix.at_2d_mut::<f64>(0, 2)? = (1.0 - alpha) * palm_center.x as f64 - beta * palm_center.y as f64;
+    *rotation_matrix.at_2d_mut::<f64>(1, 0)? = -beta;
+    *rotation_matrix.at_2d_mut::<f64>(1, 1)? = alpha;
+    *rotation_matrix.at_2d_mut::<f64>(1, 2)? = beta * palm_center.x as f64 + (1.0 - alpha) * palm_center.y as f64;
+
+    // Inverse rotation matrix
+    let tx = *rotation_matrix.at_2d::<f64>(0, 2)?;
+    let ty = *rotation_matrix.at_2d::<f64>(1, 2)?;
+    let mut inverse_rotation_matrix = Mat::new_rows_cols_with_default(2, 3, opencv::core::CV_64F, Scalar::all(0.0))?;
+    *inverse_rotation_matrix.at_2d_mut::<f64>(0, 0)? = alpha;
+    *inverse_rotation_matrix.at_2d_mut::<f64>(0, 1)? = -beta;
+    *inverse_rotation_matrix.at_2d_mut::<f64>(0, 2)? = -alpha * tx + beta * ty;
+    *inverse_rotation_matrix.at_2d_mut::<f64>(1, 0)? = beta;
+    *inverse_rotation_matrix.at_2d_mut::<f64>(1, 1)? = alpha;
+    *inverse_rotation_matrix.at_2d_mut::<f64>(1, 2)? = -beta * tx - alpha * ty;
+
+    let mut rotated_image = Mat::default();
+    imgproc::warp_affine(
+        frame,
+        &mut rotated_image,
+        &rotation_matrix,
+        Size::new(frame.cols(), frame.rows()),
+        imgproc::INTER_LINEAR,
+        opencv::core::BORDER_CONSTANT,
+        Scalar::default(),
+        opencv::core::AlgorithmHint::ALGO_HINT_DEFAULT,
+    )?;
+
+    let x0 = pt0.x.max(0.0) as i32;
+    let y0 = pt0.y.max(0.0) as i32;
+    let x1 = (pt1.x.min(frame.cols() as f32)) as i32;
+    let y1 = (pt1.y.min(frame.rows() as f32)) as i32;
+
+    let roi_rect = Rect::new(x0, y0, (x1 - x0).max(0), (y1 - y0).max(0));
+    if roi_rect.width <= 0 || roi_rect.height <= 0 {
+        return Ok(None);
     }
 
-    // Sort indices by points x, then y
-    let mut indices: Vec<usize> = (0..n).collect();
-    indices.sort_by(|&i, &j| {
-        let p_i = points[i];
-        let p_j = points[j];
-        p_i.x.cmp(&p_j.x).then_with(|| p_i.y.cmp(&p_j.y))
-    });
+    let crop = Mat::roi(&rotated_image, roi_rect)?;
 
-    // 2D cross product to find winding direction
-    fn cross(o: Point, a: Point, b: Point) -> i32 {
-        (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x)
+    let pad_left = (-pt0.x).max(0.0) as i32;
+    let pad_top = (-pt0.y).max(0.0) as i32;
+    let pad_right = (pt1.x - frame.cols() as f32).max(0.0) as i32;
+    let pad_bottom = (pt1.y - frame.rows() as f32).max(0.0) as i32;
+
+    let mut padded_crop = Mat::default();
+    opencv::core::copy_make_border(
+        &crop,
+        &mut padded_crop,
+        pad_top,
+        pad_bottom,
+        pad_left,
+        pad_right,
+        opencv::core::BORDER_CONSTANT,
+        Scalar::default(),
+    )?;
+
+    let mut resized = Mat::default();
+    imgproc::resize(
+        &padded_crop,
+        &mut resized,
+        Size::new(224, 224),
+        0.0,
+        0.0,
+        imgproc::INTER_AREA,
+    )?;
+
+    let mut rgb = Mat::default();
+    imgproc::cvt_color(
+        &resized,
+        &mut rgb,
+        imgproc::COLOR_BGR2RGB,
+        0,
+        opencv::core::AlgorithmHint::ALGO_HINT_DEFAULT,
+    )?;
+
+    let mut float_mat = Mat::default();
+    rgb.convert_to(&mut float_mat, CV_32F, 1.0 / 255.0, 0.0)?;
+
+    let blob = float_mat.reshape_nd(1, &[1, 224, 224, 3])?;
+    net.set_input(&blob, "", 1.0, Scalar::default())?;
+
+    let mut out_layers = opencv::core::Vector::<Mat>::new();
+    let out_names = net.get_unconnected_out_layers_names()?;
+    net.forward(&mut out_layers, &out_names)?;
+
+    let mut score = 1.0f32;
+    if out_layers.len() > 2 {
+        score = *out_layers.get(2)?.at_2d::<f32>(0, 0)?;
     }
 
-    let mut lower = Vec::new();
-    for &i in &indices {
-        while lower.len() >= 2 {
-            let pen = points[lower[lower.len() - 2]];
-            let last = points[lower[lower.len() - 1]];
-            if cross(pen, last, points[i]) <= 0 {
-                lower.pop();
-            } else {
-                break;
-            }
+    // Handpose model is heavily biased toward right hands.
+    // If the score is low, it might be a left hand. Try flipping the crop!
+    let mut is_flipped = false;
+    if score < 0.75 {
+        let mut flipped_rgb = Mat::default();
+        opencv::core::flip(&rgb, &mut flipped_rgb, 1)?;
+        
+        let mut flipped_float = Mat::default();
+        flipped_rgb.convert_to(&mut flipped_float, CV_32F, 1.0 / 255.0, 0.0)?;
+        
+        let blob2 = flipped_float.reshape_nd(1, &[1, 224, 224, 3])?;
+        net.set_input(&blob2, "", 1.0, Scalar::default())?;
+        
+        let mut out_layers2 = opencv::core::Vector::<Mat>::new();
+        net.forward(&mut out_layers2, &out_names)?;
+        
+        let mut flipped_score = 1.0f32;
+        if out_layers2.len() > 2 {
+            flipped_score = *out_layers2.get(2)?.at_2d::<f32>(0, 0)?;
         }
-        lower.push(i);
-    }
-
-    let mut upper = Vec::new();
-    for &i in indices.iter().rev() {
-        while upper.len() >= 2 {
-            let pen = points[upper[upper.len() - 2]];
-            let last = points[upper[upper.len() - 1]];
-            if cross(pen, last, points[i]) <= 0 {
-                upper.pop();
-            } else {
-                break;
-            }
-        }
-        upper.push(i);
-    }
-
-    lower.pop();
-    upper.pop();
-
-    lower.extend(upper);
-    lower
-}
-
-/// Computes convexity defects between a contour and its convex hull indices.
-/// Returns a list of (start_idx, end_idx, far_idx, depth_pixels).
-fn calculate_defects(contour: &[Point], hull_indices: &[usize]) -> Vec<(usize, usize, usize, f32)> {
-    let mut defects = Vec::new();
-    let n_hull = hull_indices.len();
-    if n_hull < 3 {
-        return defects;
-    }
-
-    let n_contour = contour.len();
-
-    for i in 0..n_hull {
-        let start_idx = hull_indices[i];
-        let end_idx = hull_indices[(i + 1) % n_hull];
-
-        // Find the index range wrapping around the closed contour loop
-        let mut idxs = Vec::new();
-        let mut curr = start_idx;
-        while curr != end_idx {
-            idxs.push(curr);
-            curr = (curr + 1) % n_contour;
-        }
-        idxs.push(end_idx);
-
-        if idxs.len() < 3 {
-            continue;
-        }
-
-        let start_pt = contour[start_idx];
-        let end_pt = contour[end_idx];
-
-        let vx = (end_pt.x - start_pt.x) as f32;
-        let vy = (end_pt.y - start_pt.y) as f32;
-        let v_len = (vx * vx + vy * vy).sqrt();
-        if v_len < 1e-6 {
-            continue;
-        }
-
-        let mut max_depth = 0.0f32;
-        let mut far_idx = start_idx;
-
-        for &idx in &idxs[1..(idxs.len() - 1)] {
-            let pt = contour[idx];
-            let wx = (pt.x - start_pt.x) as f32;
-            let wy = (pt.y - start_pt.y) as f32;
-
-            // Perpendicular distance = |V x W| / |V|
-            let depth = (vx * wy - vy * wx).abs() / v_len;
-
-            if depth > max_depth {
-                max_depth = depth;
-                far_idx = idx;
-            }
-        }
-
-        if max_depth > 0.0 {
-            defects.push((start_idx, end_idx, far_idx, max_depth));
+        
+        // Use the flipped result if it's more confident
+        if flipped_score > score {
+            out_layers = out_layers2;
+            score = flipped_score;
+            is_flipped = true;
         }
     }
 
-    defects
+    if out_layers.is_empty() {
+        return Ok(None);
+    }
+
+    let out_mat = out_layers.get(0)?;
+    if (out_mat.rows() * out_mat.cols() * out_mat.channels()) < 63 {
+        return Ok(None);
+    }
+
+    let inv_m00 = *inverse_rotation_matrix.at_2d::<f64>(0, 0)?;
+    let inv_m01 = *inverse_rotation_matrix.at_2d::<f64>(0, 1)?;
+    let inv_m02 = *inverse_rotation_matrix.at_2d::<f64>(0, 2)?;
+    let inv_m10 = *inverse_rotation_matrix.at_2d::<f64>(1, 0)?;
+    let inv_m11 = *inverse_rotation_matrix.at_2d::<f64>(1, 1)?;
+    let inv_m12 = *inverse_rotation_matrix.at_2d::<f64>(1, 2)?;
+
+    let mut keypoints = Vec::with_capacity(21);
+    for i in 0..21 {
+        let mut x_val = *out_mat.at_2d::<f32>(0, (i * 3) as i32)?;
+        let y_val = *out_mat.at_2d::<f32>(0, (i * 3 + 1) as i32)?;
+        
+        if is_flipped {
+            x_val = 224.0 - x_val;
+        }
+
+        let px_crop = (x_val / 224.0) * width;
+        let py_crop = (y_val / 224.0) * height;
+
+        let px_rot = px_crop + pt0.x;
+        let py_rot = py_crop + pt0.y;
+
+        let px_orig = inv_m00 * (px_rot as f64) + inv_m01 * (py_rot as f64) + inv_m02;
+        let py_orig = inv_m10 * (px_rot as f64) + inv_m11 * (py_rot as f64) + inv_m12;
+
+        keypoints.push(Point::new(
+            (px_orig as i32).clamp(0, frame.cols() - 1),
+            (py_orig as i32).clamp(0, frame.rows() - 1),
+        ));
+    }
+
+    Ok(Some(MediaPipeHandPose { keypoints, score }))
 }
 
 pub fn run_vision_loop(
     camera_id: i32,
     tx: Sender<GestureState>,
-    mut hsv_low_default: [i32; 3],
-    mut hsv_high_default: [i32; 3],
     show_preview: bool,
 ) -> Result<()> {
     // 1. Open webcam
@@ -173,72 +235,68 @@ pub fn run_vision_loop(
     cap.set(videoio::CAP_PROP_FRAME_WIDTH, 640.0)?;
     cap.set(videoio::CAP_PROP_FRAME_HEIGHT, 480.0)?;
 
+    // Initialize MediaPipe 21 Hand Landmark ONNX Neural Network Model
+    let mut handpose_net = dnn::read_net_def("models/handpose_estimation_mediapipe_2023feb.onnx")
+        .map_err(|_| anyhow::anyhow!("Failed to load models/handpose_estimation_mediapipe_2023feb.onnx. Please ensure the models/ directory exists and contains the required ONNX files."))?;
+    let mut palm_net = dnn::read_net_def("models/palm_detection_mediapipe_2023feb.onnx")
+        .map_err(|_| anyhow::anyhow!("Failed to load models/palm_detection_mediapipe_2023feb.onnx. Please ensure the models/ directory exists and contains the required ONNX files."))?;
+    
+    let _ = handpose_net.set_preferable_backend(dnn::DNN_BACKEND_OPENCV);
+    let _ = handpose_net.set_preferable_target(dnn::DNN_TARGET_CPU);
+    println!("MediaPipe 21 Hand Landmark ONNX model loaded successfully.");
+    
+    let _ = palm_net.set_preferable_backend(dnn::DNN_BACKEND_OPENCV);
+    let _ = palm_net.set_preferable_target(dnn::DNN_TARGET_CPU);
+    println!("MediaPipe Palm Detection ONNX model loaded successfully.");
+
     let window_name = "Gesture Control - Feed (Press ESC to exit)";
-    let settings_window = "HSV Calibration";
+    let settings_window = "Settings";
+
+    let mut palm_conf_int = 65;
+    let mut pose_conf_int = 75;
+    let mut debounce_frames_int = 10;
 
     if show_preview {
         highgui::named_window(window_name, highgui::WINDOW_AUTOSIZE)?;
         highgui::named_window(settings_window, highgui::WINDOW_AUTOSIZE)?;
 
-        // Create HSV Calibration Trackbars
         highgui::create_trackbar(
-            "Low H",
+            "Palm Conf %",
             settings_window,
-            Some(&mut hsv_low_default[0]),
-            180,
+            Some(&mut palm_conf_int),
+            100,
             None,
         )?;
         highgui::create_trackbar(
-            "High H",
+            "Pose Conf %",
             settings_window,
-            Some(&mut hsv_high_default[0]),
-            180,
+            Some(&mut pose_conf_int),
+            100,
             None,
         )?;
         highgui::create_trackbar(
-            "Low S",
+            "Debounce Frames",
             settings_window,
-            Some(&mut hsv_low_default[1]),
-            255,
-            None,
-        )?;
-        highgui::create_trackbar(
-            "High S",
-            settings_window,
-            Some(&mut hsv_high_default[1]),
-            255,
-            None,
-        )?;
-        highgui::create_trackbar(
-            "Low V",
-            settings_window,
-            Some(&mut hsv_low_default[2]),
-            255,
-            None,
-        )?;
-        highgui::create_trackbar(
-            "High V",
-            settings_window,
-            Some(&mut hsv_high_default[2]),
-            255,
+            Some(&mut debounce_frames_int),
+            30,
             None,
         )?;
     }
 
     let mut frame = Mat::default();
-    let mut hsv = Mat::default();
-    let mut mask = Mat::default();
-    let mut dist_mat = Mat::default();
 
     // Wave gesture detection history
     let mut last_palm_x = 0.0f32;
     let mut last_wave_time = Instant::now();
     let mut velocity_x_smoothed = 0.0f32;
+    let mut last_frame_time = Instant::now();
+    let mut hand_was_present = false;
 
-    // Last known coordinate for click position
-    let mut last_coord = (0.5f32, 0.5f32);
     let mut last_scroll_y = 0.0f32;
     let mut scroll_initialized = false;
+
+    // Gesture Debouncing History
+    let mut finger_history: std::collections::VecDeque<usize> = std::collections::VecDeque::with_capacity(10);
 
     println!("Starting vision processing loop...");
 
@@ -248,381 +306,227 @@ pub fn run_vision_loop(
             continue;
         }
 
+        let mut current_state = GestureState::Idle;
+
+        let current_time = Instant::now();
+        let dt = current_time.duration_since(last_frame_time).as_secs_f32().max(0.001);
+        last_frame_time = current_time;
+        
+        let (palm_conf_threshold, pose_conf_threshold, debounce_frames) = if show_preview {
+            let p_conf = highgui::get_trackbar_pos("Palm Conf %", settings_window).unwrap_or(palm_conf_int);
+            let h_conf = highgui::get_trackbar_pos("Pose Conf %", settings_window).unwrap_or(pose_conf_int);
+            let d_frames = highgui::get_trackbar_pos("Debounce Frames", settings_window).unwrap_or(debounce_frames_int);
+            (p_conf as f32 / 100.0, h_conf as f32 / 100.0, d_frames as usize)
+        } else {
+            (0.65, 0.75, 10)
+        };
+
+        let mut all_kps = Vec::new();
+
+        if let Ok(palms) = crate::palm::detect_mediapipe_palm(&mut palm_net, &frame, palm_conf_threshold) {
+            for palm in palms {
+                if let Ok(Some(pose)) = detect_mediapipe_handpose(&mut handpose_net, &frame, &palm) {
+                    if pose.keypoints.len() == 21 && pose.score > pose_conf_threshold {
+                        all_kps.push((pose.keypoints, pose.score));
+                    }
+                }
+            }
+        }
+
+        // Sort hands by score descending so the most confident hand is primary
+        all_kps.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+
         // Mirror frame horizontally for intuitive interaction
         let mut flipped = Mat::default();
         opencv::core::flip(&frame, &mut flipped, 1)?;
         frame = flipped;
-
-        let rows = frame.rows();
         let cols = frame.cols();
 
-        // 2. Read current HSV calibration values
-        let (low_h, high_h, low_s, high_s, low_v, high_v) = if show_preview {
-            (
-                highgui::get_trackbar_pos("Low H", settings_window)?,
-                highgui::get_trackbar_pos("High H", settings_window)?,
-                highgui::get_trackbar_pos("Low S", settings_window)?,
-                highgui::get_trackbar_pos("High S", settings_window)?,
-                highgui::get_trackbar_pos("Low V", settings_window)?,
-                highgui::get_trackbar_pos("High V", settings_window)?,
-            )
-        } else {
-            (
-                hsv_low_default[0],
-                hsv_high_default[0],
-                hsv_low_default[1],
-                hsv_high_default[1],
-                hsv_low_default[2],
-                hsv_high_default[2],
-            )
-        };
-
-        // 3. Image Processing: Segmentation
-        imgproc::gaussian_blur(
-            &frame,
-            &mut hsv,
-            Size::new(5, 5),
-            0.0,
-            0.0,
-            opencv::core::BORDER_DEFAULT,
-            opencv::core::AlgorithmHint::ALGO_HINT_DEFAULT,
-        )?;
-        imgproc::cvt_color(
-            &hsv.clone(),
-            &mut hsv,
-            imgproc::COLOR_BGR2HSV,
-            0,
-            opencv::core::AlgorithmHint::ALGO_HINT_DEFAULT,
-        )?;
-
-        // HSV Skin color thresholding
-        let lower = Scalar::new(low_h as f64, low_s as f64, low_v as f64, 0.0);
-        let upper = Scalar::new(high_h as f64, high_s as f64, high_v as f64, 0.0);
-        opencv::core::in_range(&hsv, &lower, &upper, &mut mask)?;
-
-        // Morphological clean up (opening and closing)
-        let kernel = imgproc::get_structuring_element(
-            imgproc::MORPH_ELLIPSE,
-            Size::new(5, 5),
-            Point::new(-1, -1),
-        )?;
-        imgproc::morphology_ex(
-            &mask.clone(),
-            &mut mask,
-            imgproc::MORPH_OPEN,
-            &kernel,
-            Point::new(-1, -1),
-            1,
-            opencv::core::BORDER_CONSTANT,
-            Scalar::default(),
-        )?;
-        imgproc::morphology_ex(
-            &mask.clone(),
-            &mut mask,
-            imgproc::MORPH_CLOSE,
-            &kernel,
-            Point::new(-1, -1),
-            1,
-            opencv::core::BORDER_CONSTANT,
-            Scalar::default(),
-        )?;
-
-        // 4. Contour Analysis (using generic Vector representation to avoid types module missing aliases)
-        let mut contours = opencv::core::Vector::<opencv::core::Vector<Point>>::new();
-        imgproc::find_contours(
-            &mask,
-            &mut contours,
-            imgproc::RETR_EXTERNAL,
-            imgproc::CHAIN_APPROX_SIMPLE,
-            Point::new(0, 0),
-        )?;
-
-        // Find largest contour (our hand)
-        let mut largest_contour_idx = -1;
-        let mut max_area = 0.0;
-        let mut hand_points = Vec::new();
-
-        for i in 0..contours.len() {
-            let contour = contours.get(i)?;
-
-            // Map Vector<Point> to Vec<Point> for pure Rust math
-            let mut pts = Vec::with_capacity(contour.len());
-            for j in 0..contour.len() {
-                pts.push(contour.get(j)?);
-            }
-
-            let area = calculate_contour_area(&pts);
-            if area > max_area {
-                max_area = area;
-                largest_contour_idx = i as i32;
-                hand_points = pts;
+        // Mirror keypoints to match flipped frame for all detected hands
+        for (hand_kps, _) in &mut all_kps {
+            for kp in hand_kps {
+                kp.x = cols - kp.x;
             }
         }
 
-        let mut current_state = GestureState::Idle;
+        // Process only the primary (first) hand for GestureState to maintain cursor stability
+        if let Some((primary_kps, _)) = all_kps.first() {
+            let kps = primary_kps; // Alias for primary hand logic
+            
+            let index_ext = kps[8].y < kps[6].y - 5;
+            let middle_ext = kps[12].y < kps[10].y - 5;
+            let ring_ext = kps[16].y < kps[14].y - 5;
+            let pinky_ext = kps[20].y < kps[18].y - 5;
 
-        if largest_contour_idx >= 0 && max_area > 5000.0 {
-            // 5. Distance Transform to find Palm Center & Radius
-            let mut hand_mask =
-                Mat::new_rows_cols_with_default(rows, cols, CV_8UC1, Scalar::all(0.0))?;
-            let mut draw_contours = opencv::core::Vector::<opencv::core::Vector<Point>>::new();
-            draw_contours.push(contours.get(largest_contour_idx as usize)?);
-            imgproc::draw_contours(
-                &mut hand_mask,
-                &draw_contours,
-                0,
-                Scalar::all(255.0),
-                -1, // FILLED
-                imgproc::LINE_8,
-                &Mat::default(),
-                2147483647,
-                Point::new(0, 0),
-            )?;
+            let extended_count = (index_ext as usize)
+                + (middle_ext as usize)
+                + (ring_ext as usize)
+                + (pinky_ext as usize);
 
-            // Compute distance transform (DIST_L2 = 2, DIST_MASK_3 = 3)
-            imgproc::distance_transform(&hand_mask, &mut dist_mat, 2, 3, CV_32F)?;
-
-            // Find point furthest from edge (palm center)
-            let mut palm_radius = 0.0f64;
-            let mut palm_center = Point::default();
-            opencv::core::min_max_loc(
-                &dist_mat,
-                None,
-                Some(&mut palm_radius),
-                None,
-                Some(&mut palm_center),
-                &Mat::default(),
-            )?;
-
-            let palm_radius_f32 = palm_radius as f32;
-
-            // 6. Convex Hull & Convexity Defects (computed in pure Rust)
-            let hull_indices = calculate_convex_hull_indices(&hand_points);
-            let defects = calculate_defects(&hand_points, &hull_indices);
-
-            let mut fingertips = Vec::new();
-            let mut candidates = Vec::new();
-
-            for defect in defects {
-                let start_idx = defect.0;
-                let end_idx = defect.1;
-                let far_idx = defect.2;
-                let depth = defect.3;
-
-                // Valleys must be deep (between fingers)
-                if depth > 0.4 * palm_radius_f32 && depth > 10.0 {
-                    let start_pt = hand_points[start_idx];
-                    let end_pt = hand_points[end_idx];
-                    let far_pt = hand_points[far_idx];
-
-                    // Candidates must be far enough from palm center
-                    if distance(start_pt, palm_center) > 1.3 * palm_radius_f32 {
-                        candidates.push(start_pt);
-                    }
-                    if distance(end_pt, palm_center) > 1.3 * palm_radius_f32 {
-                        candidates.push(end_pt);
-                    }
-
-                    if show_preview {
-                        // Draw valley depth lines
-                        imgproc::circle(
-                            &mut frame,
-                            far_pt,
-                            4,
-                            Scalar::new(0.0, 0.0, 255.0, 0.0),
-                            -1,
-                            8,
-                            0,
-                        )?;
-                        imgproc::line(
-                            &mut frame,
-                            start_pt,
-                            far_pt,
-                            Scalar::new(0.0, 255.0, 0.0, 0.0),
-                            1,
-                            8,
-                            0,
-                        )?;
-                        imgproc::line(
-                            &mut frame,
-                            end_pt,
-                            far_pt,
-                            Scalar::new(0.0, 255.0, 0.0, 0.0),
-                            1,
-                            8,
-                            0,
-                        )?;
-                    }
+            // Gesture Debouncing: Low-pass filter using mode of last N frames
+            if debounce_frames == 0 {
+                finger_history.clear();
+            } else {
+                while finger_history.len() >= debounce_frames {
+                    finger_history.pop_front();
                 }
+                finger_history.push_back(extended_count);
             }
 
-            // Cluster candidates to merge duplicates
-            for cand in candidates {
-                let mut exists = false;
-                for ft in &fingertips {
-                    if distance(cand, *ft) < 0.6 * palm_radius_f32 {
-                        exists = true;
-                        break;
+            let debounced_count = if debounce_frames == 0 {
+                extended_count
+            } else {
+                let mut counts = [0; 5];
+                for &c in &finger_history {
+                    if c <= 4 {
+                        counts[c] += 1;
                     }
                 }
-                // Fingers should also point upwards generally (Y coordinate smaller than palm)
-                if !exists && cand.y < palm_center.y + (0.5 * palm_radius_f32) as i32 {
-                    fingertips.push(cand);
-                }
-            }
+                counts.iter().enumerate()
+                    .max_by_key(|&(_, &val)| val)
+                    .map(|(idx, _)| idx)
+                    .unwrap_or(extended_count)
+            };
 
-            // Draw palm and fingertips in debug mode
-            if show_preview {
-                imgproc::circle(
-                    &mut frame,
-                    palm_center,
-                    palm_radius_f32 as i32,
-                    Scalar::new(255.0, 0.0, 0.0, 0.0),
-                    2,
-                    8,
-                    0,
-                )?;
-                imgproc::circle(
-                    &mut frame,
-                    palm_center,
-                    6,
-                    Scalar::new(255.0, 255.0, 0.0, 0.0),
-                    -1,
-                    8,
-                    0,
-                )?;
-
-                for ft in &fingertips {
-                    imgproc::circle(
-                        &mut frame,
-                        *ft,
-                        8,
-                        Scalar::new(0.0, 255.0, 255.0, 0.0),
-                        -1,
-                        8,
-                        0,
-                    )?;
-                }
-            }
-
-            // Define "tracking bounding box" in center of webcam frame
-            // 640x480 resolution -> Center area: X [160, 480], Y [120, 360]
             let track_x_min = 160.0f32;
             let track_x_max = 480.0f32;
             let track_y_min = 120.0f32;
             let track_y_max = 360.0f32;
 
-            if show_preview {
-                // Draw tracking region boundary
-                imgproc::rectangle(
-                    &mut frame,
-                    Rect::new(
-                        track_x_min as i32,
-                        track_y_min as i32,
-                        (track_x_max - track_x_min) as i32,
-                        (track_y_max - track_y_min) as i32,
-                    ),
-                    Scalar::new(255.0, 255.0, 255.0, 0.0),
-                    1,
-                    8,
-                    0,
-                )?;
-            }
-
-            // Helper to map Point inside tracking window to [0.0, 1.0] range
-            let map_coordinates = |pt: Point| -> (f32, f32) {
+            let map_coords = |pt: Point| -> (f32, f32) {
                 let nx = ((pt.x as f32) - track_x_min) / (track_x_max - track_x_min);
                 let ny = ((pt.y as f32) - track_y_min) / (track_y_max - track_y_min);
                 (nx.clamp(0.0, 1.0), ny.clamp(0.0, 1.0))
             };
 
-            // 7. Gesture Classification
-            let num_fingers = fingertips.len();
-
-            // Wave Gesture Detection
-            let current_time = Instant::now();
+            let palm_pt = kps[0];
             let elapsed_wave = current_time.duration_since(last_wave_time).as_secs_f32();
-            let dx = (palm_center.x as f32) - last_palm_x;
-            last_palm_x = palm_center.x as f32;
-
-            // Compute smoothed velocity
-            let alpha_vel = 0.3f32;
-            velocity_x_smoothed = alpha_vel * dx + (1.0 - alpha_vel) * velocity_x_smoothed;
+            
+            if !hand_was_present {
+                last_palm_x = palm_pt.x as f32;
+                velocity_x_smoothed = 0.0;
+            }
+            
+            let dx = (palm_pt.x as f32) - last_palm_x;
+            last_palm_x = palm_pt.x as f32;
+            
+            let velocity = dx / dt;
+            let alpha_vel = (dt * 10.0).clamp(0.0, 1.0);
+            velocity_x_smoothed = alpha_vel * velocity + (1.0 - alpha_vel) * velocity_x_smoothed;
 
             let mut waved = false;
-            if num_fingers >= 4 && elapsed_wave > 1.2 {
-                // Fast movement to the left (negative velocity)
-                if velocity_x_smoothed < -15.0 {
+            if debounced_count >= 4 && elapsed_wave > 1.2 {
+                if velocity_x_smoothed < -450.0 {
                     current_state = GestureState::WaveLeft;
                     last_wave_time = current_time;
                     waved = true;
-                    println!("Wave Left Detected! (Velocity: {:.2})", velocity_x_smoothed);
-                }
-                // Fast movement to the right (positive velocity)
-                else if velocity_x_smoothed > 15.0 {
+                } else if velocity_x_smoothed > 450.0 {
                     current_state = GestureState::WaveRight;
                     last_wave_time = current_time;
                     waved = true;
-                    println!(
-                        "Wave Right Detected! (Velocity: {:.2})",
-                        velocity_x_smoothed
-                    );
                 }
             }
 
+            hand_was_present = true;
+
             if !waved {
-                match num_fingers {
+                match debounced_count {
                     0 => {
-                        // Pinch / Fist -> Click/Drag state
-                        let coord = map_coordinates(palm_center);
-                        current_state = GestureState::Click {
-                            x: coord.0,
-                            y: coord.1,
-                        };
-                        last_coord = coord;
+                        let coord = map_coords(kps[5]);
+                        current_state = GestureState::Click { x: coord.0, y: coord.1 };
                         scroll_initialized = false;
                     }
                     1 => {
-                        // 1 Finger extended -> Hover / Move state
-                        let tip = fingertips[0];
-                        let coord = map_coordinates(tip);
-                        current_state = GestureState::Hover {
-                            x: coord.0,
-                            y: coord.1,
-                        };
-                        last_coord = coord;
+                        let coord = map_coords(kps[8]);
+                        current_state = GestureState::Hover { x: coord.0, y: coord.1 };
                         scroll_initialized = false;
                     }
                     2 => {
-                        // 2 Fingers extended -> Scroll state
-                        let avg_y = fingertips.iter().map(|f| f.y as f32).sum::<f32>() / 2.0;
+                        let avg_y = (kps[8].y as f32 + kps[12].y as f32) / 2.0;
                         if !scroll_initialized {
                             last_scroll_y = avg_y;
                             scroll_initialized = true;
                             current_state = GestureState::Scroll { dy: 0.0 };
                         } else {
-                            let dy = (avg_y - last_scroll_y) / 10.0; // Scale scroll sensitivity
+                            let dy = (avg_y - last_scroll_y) / 10.0;
                             current_state = GestureState::Scroll { dy };
                             last_scroll_y = avg_y;
                         }
                     }
                     _ => {
-                        // Open hand (no wave) -> Hover using last coordinate
-                        current_state = GestureState::Hover {
-                            x: last_coord.0,
-                            y: last_coord.1,
-                        };
+                        let coord = map_coords(kps[0]);
+                        current_state = GestureState::Hover { x: coord.0, y: coord.1 };
                         scroll_initialized = false;
                     }
                 }
             }
         } else {
-            // No hand detected
-            current_state = GestureState::Idle;
+            hand_was_present = false;
+            velocity_x_smoothed = 0.0;
+        }
+
+        // Draw all detected hands
+        if show_preview {
+            for (hand_idx, (hand_kps, pose_score)) in all_kps.iter().enumerate() {
+                let connections = [
+                    (0, 1), (1, 2), (2, 3), (3, 4),      // Thumb
+                    (0, 5), (5, 6), (6, 7), (7, 8),      // Index
+                    (5, 9), (9, 10), (10, 11), (11, 12), // Middle
+                    (9, 13), (13, 14), (14, 15), (15, 16),// Ring
+                    (13, 17), (17, 18), (18, 19), (19, 20),// Pinky
+                    (0, 17),
+                ];
+                
+                // Primary hand is drawn in Cyan, secondary hands in Magenta
+                let color = if hand_idx == 0 { Scalar::new(255.0, 255.0, 0.0, 0.0) } else { Scalar::new(255.0, 0.0, 255.0, 0.0) };
+                
+                for &(start, end) in &connections {
+                    let _ = imgproc::line(&mut frame, hand_kps[start], hand_kps[end], color, 2, 8, 0);
+                }
+                for kp in hand_kps {
+                    let _ = imgproc::circle(&mut frame, *kp, 5, Scalar::new(0.0, 255.0, 255.0, 0.0), -1, 8, 0);
+                }
+                let _ = imgproc::put_text(
+                    &mut frame,
+                    &format!("Hand {} Score: {:.2}", hand_idx + 1, pose_score),
+                    Point::new(20, 80 + (hand_idx as i32 * 30)),
+                    imgproc::FONT_HERSHEY_SIMPLEX,
+                    0.6,
+                    color,
+                    1,
+                    8,
+                    false,
+                );
+            }
+        }
+
+        // Draw tracking region boundary
+        if show_preview {
+            let track_x_min = 160.0f32;
+            let track_x_max = 480.0f32;
+            let track_y_min = 120.0f32;
+            let track_y_max = 360.0f32;
+            
+            let _ = imgproc::rectangle(
+                &mut frame,
+                Rect::new(
+                    track_x_min as i32,
+                    track_y_min as i32,
+                    (track_x_max - track_x_min) as i32,
+                    (track_y_max - track_y_min) as i32,
+                ),
+                Scalar::new(255.0, 255.0, 255.0, 0.0),
+                1,
+                8,
+                0,
+            );
+        }
+
+        if matches!(current_state, GestureState::Idle) {
             scroll_initialized = false;
         }
 
-        // 8. Transmit State to Controller Thread
+        // Transmit State to Controller Thread
         tx.send(current_state)?;
 
         // Draw HUD overlay in preview window
@@ -637,7 +541,7 @@ pub fn run_vision_loop(
             };
 
             // Display HUD on frame
-            imgproc::put_text(
+            let _ = imgproc::put_text(
                 &mut frame,
                 &label,
                 Point::new(20, 40),
@@ -647,11 +551,10 @@ pub fn run_vision_loop(
                 2,
                 8,
                 false,
-            )?;
+            );
 
-            // Render camera feed and calibration mask
+            // Render camera feed
             highgui::imshow(window_name, &frame)?;
-            highgui::imshow("Mask View", &mask)?;
 
             let key = highgui::wait_key(10)?;
             if key == 27 {
@@ -666,4 +569,139 @@ pub fn run_vision_loop(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+
+
+    #[test]
+    fn test_mediapipe_palm_detection() {
+        let mut net = dnn::read_net_def("models/palm_detection_mediapipe_2023feb.onnx").unwrap();
+        let frame = opencv::imgcodecs::imread("test_assets/hand.jpg", opencv::imgcodecs::IMREAD_COLOR).unwrap();
+        if let Some(palm) = crate::palm::detect_mediapipe_palm(&mut net, &frame, 0.65).unwrap_or_default().first() {
+            println!("Palm detected at x={}, y={}, score={}, angle={}", palm.center.x, palm.center.y, palm.score, palm.angle);
+            assert!(palm.score > 0.5);
+        } else {
+            panic!("Palm not detected in real test image!");
+        }
+    }
+
+    #[test]
+    fn test_load_mediapipe_onnx_models() {
+        let palm_net = dnn::read_net_def("models/palm_detection_mediapipe_2023feb.onnx");
+        if let Err(ref e) = palm_net {
+            println!("palm_net error: {:?}", e);
+        }
+        let handpose_net = dnn::read_net_def("models/handpose_estimation_mediapipe_2023feb.onnx");
+        if let Err(ref e) = handpose_net {
+            println!("handpose_net error: {:?}", e);
+        }
+        assert!(palm_net.is_ok(), "Failed to load palm_detection_mediapipe_2023feb.onnx: {:?}", palm_net.err());
+        assert!(handpose_net.is_ok(), "Failed to load handpose_estimation_mediapipe_2023feb.onnx: {:?}", handpose_net.err());
+    }
+
+    #[test]
+    fn test_mediapipe_handpose_tensor_output() {
+        if let Ok(mut net) = dnn::read_net_def("models/handpose_estimation_mediapipe_2023feb.onnx") {
+            let dummy = Mat::new_rows_cols_with_default(224, 224, opencv::core::CV_8UC3, Scalar::all(128.0)).unwrap();
+            let mut float_mat = Mat::default();
+            dummy.convert_to(&mut float_mat, CV_32F, 1.0 / 255.0, 0.0).unwrap();
+            let blob = float_mat.reshape_nd(1, &[1, 224, 224, 3]).unwrap();
+            net.set_input(&blob, "", 1.0, Scalar::default()).unwrap();
+            let mut out_layers = opencv::core::Vector::<Mat>::new();
+            let out_names = net.get_unconnected_out_layers_names().unwrap();
+            net.forward(&mut out_layers, &out_names).unwrap();
+            if !out_layers.is_empty() {
+                for i in 0..out_layers.len() {
+                    let m = out_layers.get(i).unwrap();
+                    println!("Layer {}: rows {}, cols {}, dims {:?}", i, m.rows(), m.cols(), m.size().unwrap());
+                }
+                let out_mat = out_layers.get(0).unwrap();
+                for i in 0..5 {
+                    let x = *out_mat.at_2d::<f32>(0, (i * 3) as i32).unwrap();
+                    let y = *out_mat.at_2d::<f32>(0, (i * 3 + 1) as i32).unwrap();
+                    let z = *out_mat.at_2d::<f32>(0, (i * 3 + 2) as i32).unwrap();
+                    println!("Keypoint {}: x={:.4}, y={:.4}, z={:.4}", i, x, y, z);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_handpose_drawing_on_image() {
+        let mut net = dnn::read_net_def("models/handpose_estimation_mediapipe_2023feb.onnx").unwrap();
+        let mut palm_net = dnn::read_net_def("models/palm_detection_mediapipe_2023feb.onnx").unwrap();
+
+        // 1. Read real test image
+        let original_img = opencv::imgcodecs::imread("test_assets/hand.jpg", opencv::imgcodecs::IMREAD_COLOR).unwrap();
+        let mut img = Mat::default();
+        opencv::core::copy_make_border(&original_img, &mut img, 512, 512, 512, 512, opencv::core::BORDER_CONSTANT, Scalar::all(255.0)).unwrap();
+
+        // 2. Run Palm Detection
+        let palms = crate::palm::detect_mediapipe_palm(&mut palm_net, &img, 0.65).unwrap();
+        let palm = palms.first().expect("Palm not detected");
+
+        // 3. Run Handpose Detection
+        let result = detect_mediapipe_handpose(&mut net, &img, &palm).unwrap();
+
+        assert!(result.is_some());
+        let pose = result.unwrap();
+        println!("Detected 21 keypoints with score {}", pose.score);
+
+        // Assert orientation bug does not exist (landmark 8/fingertip lies inside the hand's expanded image region)
+        let tip = pose.keypoints[8];
+        let bx = palm.bbox.x;
+        let by = palm.bbox.y;
+        let bw = palm.bbox.width;
+        let bh = palm.bbox.height;
+        
+        let is_inside_expanded_box = tip.x >= bx - bw && tip.x <= bx + 2 * bw && tip.y >= by - 2 * bh && tip.y <= by + 2 * bh;
+        assert!(is_inside_expanded_box, "Orientation Bug Caught! Fingertip x={} y={} is wildly out of bounds of palm x={} y={} w={} h={}", tip.x, tip.y, bx, by, bw, bh);
+
+        // 4. Draw keypoints
+        for p in pose.keypoints.iter() {
+            imgproc::circle(&mut img, *p, 5, Scalar::new(0.0, 255.0, 255.0, 0.0), -1, imgproc::LINE_8, 0).unwrap();
+        }
+
+        let out_path = std::env::temp_dir().join("test_result.jpg");
+        opencv::imgcodecs::imwrite(out_path.to_str().unwrap(), &img, &opencv::core::Vector::new()).unwrap();
+        println!("test_result.jpg written successfully to {:?}", out_path);
+    }
+
+    #[test]
+    fn test_far_blank_image() {
+        // Test False Acceptance Rate (FAR): A blank (solid black) image should yield NO palm.
+        let mut net = dnn::read_net_def("models/palm_detection_mediapipe_2023feb.onnx").unwrap();
+        let frame = Mat::new_rows_cols_with_default(480, 640, opencv::core::CV_8UC3, Scalar::all(0.0)).unwrap();
+        let result = crate::palm::detect_mediapipe_palm(&mut net, &frame, 0.65).unwrap();
+        assert!(result.is_empty(), "FAR Failure: Palm detected in solid black image!");
+    }
+
+    #[test]
+    fn test_far_noise_image() {
+        // Test False Acceptance Rate (FAR): Random static noise should yield NO palm.
+        let mut net = dnn::read_net_def("models/palm_detection_mediapipe_2023feb.onnx").unwrap();
+        let mut frame = Mat::new_rows_cols_with_default(480, 640, opencv::core::CV_8UC3, Scalar::all(0.0)).unwrap();
+        opencv::core::randu(&mut frame, &Scalar::all(0.0), &Scalar::all(255.0)).unwrap();
+        let result = crate::palm::detect_mediapipe_palm(&mut net, &frame, 0.65).unwrap();
+        assert!(result.is_empty(), "FAR Failure: Palm detected in random noise image!");
+    }
+
+    #[test]
+    fn test_far_geometric_shapes() {
+        // Test False Acceptance Rate (FAR): Random geometric shapes (mocking background objects or faces) should yield NO palm.
+        let mut net = dnn::read_net_def("models/palm_detection_mediapipe_2023feb.onnx").unwrap();
+        let mut frame = Mat::new_rows_cols_with_default(480, 640, opencv::core::CV_8UC3, Scalar::all(255.0)).unwrap();
+        
+        // Draw some random skin-colored blobs and shapes that are NOT hands
+        imgproc::circle(&mut frame, Point::new(320, 240), 100, Scalar::new(140.0, 180.0, 220.0, 0.0), -1, imgproc::LINE_8, 0).unwrap();
+        imgproc::rectangle(&mut frame, Rect::new(100, 100, 150, 200), Scalar::new(120.0, 150.0, 200.0, 0.0), -1, imgproc::LINE_8, 0).unwrap();
+        imgproc::circle(&mut frame, Point::new(500, 100), 50, Scalar::new(50.0, 50.0, 200.0, 0.0), -1, imgproc::LINE_8, 0).unwrap();
+        
+        let result = crate::palm::detect_mediapipe_palm(&mut net, &frame, 0.65).unwrap();
+        assert!(result.is_empty(), "FAR Failure: Palm detected in geometric shapes image!");
+    }
 }
