@@ -22,6 +22,7 @@ pub enum GestureState {
 pub struct MediaPipeHandPose {
     pub keypoints: Vec<Point>,
     pub score: f32,
+    pub is_left_hand: bool,
 }
 
 /// Detects 21 3D Hand Landmarks on a cropped Hand ROI using OpenCV Zoo MediaPipe ONNX Neural Model
@@ -143,40 +144,6 @@ pub fn detect_mediapipe_handpose(
     let out_names = net.get_unconnected_out_layers_names()?;
     net.forward(&mut out_layers, &out_names)?;
 
-    let mut score = 1.0f32;
-    if out_layers.len() > 2 {
-        score = *out_layers.get(2)?.at_2d::<f32>(0, 0)?;
-    }
-
-    // Handpose model is heavily biased toward right hands.
-    // If the score is low, it might be a left hand. Try flipping the crop!
-    let mut is_flipped = false;
-    if score < 0.75 {
-        let mut flipped_rgb = Mat::default();
-        opencv::core::flip(&rgb, &mut flipped_rgb, 1)?;
-        
-        let mut flipped_float = Mat::default();
-        flipped_rgb.convert_to(&mut flipped_float, CV_32F, 1.0 / 255.0, 0.0)?;
-        
-        let blob2 = flipped_float.reshape_nd(1, &[1, 224, 224, 3])?;
-        net.set_input(&blob2, "", 1.0, Scalar::default())?;
-        
-        let mut out_layers2 = opencv::core::Vector::<Mat>::new();
-        net.forward(&mut out_layers2, &out_names)?;
-        
-        let mut flipped_score = 1.0f32;
-        if out_layers2.len() > 2 {
-            flipped_score = *out_layers2.get(2)?.at_2d::<f32>(0, 0)?;
-        }
-        
-        // Use the flipped result if it's more confident
-        if flipped_score > score {
-            out_layers = out_layers2;
-            score = flipped_score;
-            is_flipped = true;
-        }
-    }
-
     if out_layers.is_empty() {
         return Ok(None);
     }
@@ -184,6 +151,13 @@ pub fn detect_mediapipe_handpose(
     let out_mat = out_layers.get(0)?;
     if (out_mat.rows() * out_mat.cols() * out_mat.channels()) < 63 {
         return Ok(None);
+    }
+
+    let mut score = 1.0f32;
+    
+    if out_layers.len() > 2 {
+        // Layer 1 is Hand Presence Confidence
+        score = *out_layers.get(1)?.at_2d::<f32>(0, 0)?;
     }
 
     let inv_m00 = *inverse_rotation_matrix.at_2d::<f64>(0, 0)?;
@@ -195,12 +169,8 @@ pub fn detect_mediapipe_handpose(
 
     let mut keypoints = Vec::with_capacity(21);
     for i in 0..21 {
-        let mut x_val = *out_mat.at_2d::<f32>(0, (i * 3) as i32)?;
+        let x_val = *out_mat.at_2d::<f32>(0, (i * 3) as i32)?;
         let y_val = *out_mat.at_2d::<f32>(0, (i * 3 + 1) as i32)?;
-        
-        if is_flipped {
-            x_val = 224.0 - x_val;
-        }
 
         let px_crop = (x_val / 224.0) * width;
         let py_crop = (y_val / 224.0) * height;
@@ -216,8 +186,23 @@ pub fn detect_mediapipe_handpose(
             (py_orig as i32).clamp(0, frame.rows() - 1),
         ));
     }
+    // A robust geometric heuristic for handedness:
+    // Assuming the user is facing their palm to the camera (standard for gesture control),
+    // the cross product of the vectors (Wrist -> Index MCP) and (Wrist -> Pinky MCP)
+    // will definitively tell us if it's a left or right hand.
+    let dx1 = keypoints[5].x - keypoints[0].x;
+    let dy1 = keypoints[5].y - keypoints[0].y;
+    let dx2 = keypoints[17].x - keypoints[0].x;
+    let dy2 = keypoints[17].y - keypoints[0].y;
+    
+    // 2D Cross product Z component
+    let cross = dx1 * dy2 - dy1 * dx2;
+    // For a palm facing the camera (unmirrored):
+    // cross > 0 means Pinky is to the right of Index -> Right Hand
+    // cross < 0 means Pinky is to the left of Index -> Left Hand
+    let is_left_hand = cross < 0;
 
-    Ok(Some(MediaPipeHandPose { keypoints, score }))
+    Ok(Some(MediaPipeHandPose { keypoints, score, is_left_hand }))
 }
 
 pub fn run_vision_loop(
@@ -327,7 +312,7 @@ pub fn run_vision_loop(
             for palm in palms {
                 if let Ok(Some(pose)) = detect_mediapipe_handpose(&mut handpose_net, &frame, &palm) {
                     if pose.keypoints.len() == 21 && pose.score > pose_conf_threshold {
-                        all_kps.push((pose.keypoints, pose.score));
+                        all_kps.push((pose.keypoints, pose.score, pose.is_left_hand));
                     }
                 }
             }
@@ -343,20 +328,28 @@ pub fn run_vision_loop(
         let cols = frame.cols();
 
         // Mirror keypoints to match flipped frame for all detected hands
-        for (hand_kps, _) in &mut all_kps {
+        for (hand_kps, _, _) in &mut all_kps {
             for kp in hand_kps {
                 kp.x = cols - kp.x;
             }
         }
 
         // Process only the primary (first) hand for GestureState to maintain cursor stability
-        if let Some((primary_kps, _)) = all_kps.first() {
+        if let Some((primary_kps, _, _)) = all_kps.first() {
             let kps = primary_kps; // Alias for primary hand logic
-            
-            let index_ext = kps[8].y < kps[6].y - 5;
-            let middle_ext = kps[12].y < kps[10].y - 5;
-            let ring_ext = kps[16].y < kps[14].y - 5;
-            let pinky_ext = kps[20].y < kps[18].y - 5;
+            let dist = |p1: Point, p2: Point| -> f32 {
+                let dx = (p1.x - p2.x) as f32;
+                let dy = (p1.y - p2.y) as f32;
+                (dx * dx + dy * dy).sqrt()
+            };
+
+            // A finger is considered extended if its tip is further from the wrist than its PIP joint.
+            // This relies purely on relative geometric distance and works in 360 degrees of rotation.
+            let wrist = kps[0];
+            let index_ext = dist(wrist, kps[8]) > dist(wrist, kps[6]);
+            let middle_ext = dist(wrist, kps[12]) > dist(wrist, kps[10]);
+            let ring_ext = dist(wrist, kps[16]) > dist(wrist, kps[14]);
+            let pinky_ext = dist(wrist, kps[20]) > dist(wrist, kps[18]);
 
             let extended_count = (index_ext as usize)
                 + (middle_ext as usize)
@@ -467,7 +460,9 @@ pub fn run_vision_loop(
 
         // Draw all detected hands
         if show_preview {
-            for (hand_idx, (hand_kps, pose_score)) in all_kps.iter().enumerate() {
+            let mut left_count = 0;
+            let mut right_count = 0;
+            for (_hand_idx, (hand_kps, pose_score, is_left_hand)) in all_kps.iter().enumerate() {
                 let connections = [
                     (0, 1), (1, 2), (2, 3), (3, 4),      // Thumb
                     (0, 5), (5, 6), (6, 7), (7, 8),      // Index
@@ -477,8 +472,15 @@ pub fn run_vision_loop(
                     (0, 17),
                 ];
                 
-                // Primary hand is drawn in Cyan, secondary hands in Magenta
-                let color = if hand_idx == 0 { Scalar::new(255.0, 255.0, 0.0, 0.0) } else { Scalar::new(255.0, 0.0, 255.0, 0.0) };
+                // Fixed colors: Magenta for Left Hand, Cyan for Right Hand
+                let color = if *is_left_hand { Scalar::new(255.0, 0.0, 255.0, 0.0) } else { Scalar::new(255.0, 255.0, 0.0, 0.0) };
+                let label_name = if *is_left_hand {
+                    left_count += 1;
+                    if left_count > 1 { format!("Left Hand {}", left_count) } else { "Left Hand".to_string() }
+                } else {
+                    right_count += 1;
+                    if right_count > 1 { format!("Right Hand {}", right_count) } else { "Right Hand".to_string() }
+                };
                 
                 for &(start, end) in &connections {
                     let _ = imgproc::line(&mut frame, hand_kps[start], hand_kps[end], color, 2, 8, 0);
@@ -486,10 +488,11 @@ pub fn run_vision_loop(
                 for kp in hand_kps {
                     let _ = imgproc::circle(&mut frame, *kp, 5, Scalar::new(0.0, 255.0, 255.0, 0.0), -1, 8, 0);
                 }
+                let y_offset = 80 + ((left_count + right_count - 1) as i32 * 30);
                 let _ = imgproc::put_text(
                     &mut frame,
-                    &format!("Hand {} Score: {:.2}", hand_idx + 1, pose_score),
-                    Point::new(20, 80 + (hand_idx as i32 * 30)),
+                    &format!("{} Score: {:.2}", label_name, pose_score),
+                    Point::new(20, y_offset),
                     imgproc::FONT_HERSHEY_SIMPLEX,
                     0.6,
                     color,
@@ -703,5 +706,65 @@ mod tests {
         
         let result = crate::palm::detect_mediapipe_palm(&mut net, &frame, 0.65).unwrap();
         assert!(result.is_empty(), "FAR Failure: Palm detected in geometric shapes image!");
+    }
+
+    #[test]
+    fn test_handedness_scores() -> Result<()> {
+        let mut net = dnn::read_net_def("models/handpose_estimation_mediapipe_2023feb.onnx")?;
+        
+        let out_names = net.get_unconnected_out_layers_names()?;
+        for i in 0..out_names.len() {
+            println!("Layer {}: {}", i, out_names.get(i)?);
+        }
+        
+        let img = opencv::imgcodecs::imread("test_assets/hand.jpg", opencv::imgcodecs::IMREAD_COLOR)?;
+        
+        let mut evaluate = |net: &mut dnn::Net, img: &Mat| -> Result<(f32, f32)> {
+            let mut resized = Mat::default();
+            imgproc::resize(img, &mut resized, Size::new(224, 224), 0.0, 0.0, imgproc::INTER_AREA)?;
+            let mut rgb = Mat::default();
+            imgproc::cvt_color(&resized, &mut rgb, imgproc::COLOR_BGR2RGB, 0, opencv::core::AlgorithmHint::ALGO_HINT_DEFAULT)?;
+            
+            let mut float_mat = Mat::default();
+            rgb.convert_to(&mut float_mat, CV_32F, 1.0 / 255.0, 0.0)?;
+            let blob = float_mat.reshape_nd(1, &[1, 224, 224, 3])?;
+            net.set_input(&blob, "", 1.0, Scalar::default())?;
+            let mut out_layers = opencv::core::Vector::<Mat>::new();
+            let out_names = net.get_unconnected_out_layers_names()?;
+            net.forward(&mut out_layers, &out_names)?;
+            
+            let keypoints = out_layers.get(0)?;
+            let thumb_x = *keypoints.at_2d::<f32>(0, 4 * 3)?; // Thumb tip x
+            let pinky_x = *keypoints.at_2d::<f32>(0, 20 * 3)?; // Pinky tip x
+            println!("    Thumb X: {:.1}, Pinky X: {:.1}", thumb_x, pinky_x);
+            
+            let layer1 = *out_layers.get(1)?.at_2d::<f32>(0, 0)?;
+            let layer2 = *out_layers.get(2)?.at_2d::<f32>(0, 0)?;
+            
+            let mut flipped_rgb = Mat::default();
+            opencv::core::flip(&rgb, &mut flipped_rgb, 1)?;
+            let mut flipped_float = Mat::default();
+            flipped_rgb.convert_to(&mut flipped_float, CV_32F, 1.0 / 255.0, 0.0)?;
+            let blob2 = flipped_float.reshape_nd(1, &[1, 224, 224, 3])?;
+            net.set_input(&blob2, "", 1.0, Scalar::default())?;
+            let mut out_layers2 = opencv::core::Vector::<Mat>::new();
+            net.forward(&mut out_layers2, &out_names)?;
+            let flipped_layer1 = *out_layers2.get(1)?.at_2d::<f32>(0, 0)?;
+            let flipped_layer2 = *out_layers2.get(2)?.at_2d::<f32>(0, 0)?;
+            
+            println!("  Unflipped -> L1: {:.3}, L2: {:.3}", layer1, layer2);
+            println!("  Flipped   -> L1: {:.3}, L2: {:.3}", flipped_layer1, flipped_layer2);
+            Ok((layer2, flipped_layer2))
+        };
+        
+        println!("Right Hand Image:");
+        evaluate(&mut net, &img)?;
+        
+        println!("Left Hand Image:");
+        let mut left_hand_img = Mat::default();
+        opencv::core::flip(&img, &mut left_hand_img, 1)?;
+        evaluate(&mut net, &left_hand_img)?;
+        
+        Ok(())
     }
 }

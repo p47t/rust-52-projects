@@ -112,7 +112,7 @@ pub fn detect_mediapipe_palm(
     }
     
     let mut indices = Vector::<i32>::new();
-    dnn::nms_boxes(&boxes, &scores, 0.5, 0.3, &mut indices, 1.0, 0)?;
+    dnn::nms_boxes(&boxes, &scores, 0.5, 0.1, &mut indices, 1.0, 0)?;
     
     if indices.is_empty() {
         return Ok(Vec::new());
