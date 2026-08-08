@@ -327,6 +327,21 @@ pub fn run_vision_loop(
 
         // Sort hands by score descending so the most confident hand is primary
         all_kps.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        
+        // Ensure at most one Left Hand and one Right Hand exist, picking the highest confidence one
+        let mut filtered_kps = Vec::new();
+        let mut has_left = false;
+        let mut has_right = false;
+        for kp in all_kps {
+            if kp.2 && !has_left {
+                has_left = true;
+                filtered_kps.push(kp);
+            } else if !kp.2 && !has_right {
+                has_right = true;
+                filtered_kps.push(kp);
+            }
+        }
+        let mut all_kps = filtered_kps;
 
         // Mirror frame horizontally for intuitive interaction
         let mut flipped = Mat::default();
