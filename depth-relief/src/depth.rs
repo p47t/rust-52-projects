@@ -1,9 +1,12 @@
 use anyhow::{bail, Result};
+#[cfg(not(opencv5))]
+use opencv::calib3d::StereoBM;
+#[cfg(opencv5)]
+use opencv::stereo::StereoBM;
 use opencv::{
-    core::{AlgorithmHint, Mat, Scalar, Size, CV_32F},
+    core::{Mat, Scalar, Size, CV_32F},
     dnn, imgproc,
     prelude::*,
-    stereo,
 };
 
 #[derive(Debug, Clone, Copy)]
@@ -38,13 +41,7 @@ impl Default for DepthPostProcessOptions {
 pub fn extract_high_pass_detail(img: &Mat, target_size: Size) -> Result<Mat> {
     let mut gray = Mat::default();
     if img.channels() > 1 {
-        imgproc::cvt_color(
-            img,
-            &mut gray,
-            imgproc::COLOR_BGR2GRAY,
-            0,
-            AlgorithmHint::ALGO_HINT_DEFAULT,
-        )?;
+        imgproc::cvt_color_def(img, &mut gray, imgproc::COLOR_BGR2GRAY)?;
     } else {
         gray = img.clone();
     }
@@ -64,15 +61,7 @@ pub fn extract_high_pass_detail(img: &Mat, target_size: Size) -> Result<Mat> {
 
     let mut blurred = Mat::default();
     let ksize = Size::new(15, 15);
-    imgproc::gaussian_blur(
-        &f32_gray,
-        &mut blurred,
-        ksize,
-        3.0,
-        3.0,
-        opencv::core::BORDER_DEFAULT,
-        AlgorithmHint::ALGO_HINT_DEFAULT,
-    )?;
+    imgproc::gaussian_blur_def(&f32_gray, &mut blurred, ksize, 3.0)?;
 
     let mut detail_map = Mat::new_rows_cols_with_default(
         target_size.height,
@@ -329,22 +318,10 @@ pub fn estimate_depth_stereo(
 
     let mut left_gray = Mat::default();
     let mut right_gray = Mat::default();
-    imgproc::cvt_color(
-        left,
-        &mut left_gray,
-        imgproc::COLOR_BGR2GRAY,
-        0,
-        AlgorithmHint::ALGO_HINT_DEFAULT,
-    )?;
-    imgproc::cvt_color(
-        right,
-        &mut right_gray,
-        imgproc::COLOR_BGR2GRAY,
-        0,
-        AlgorithmHint::ALGO_HINT_DEFAULT,
-    )?;
+    imgproc::cvt_color_def(left, &mut left_gray, imgproc::COLOR_BGR2GRAY)?;
+    imgproc::cvt_color_def(right, &mut right_gray, imgproc::COLOR_BGR2GRAY)?;
 
-    let mut stereo = stereo::StereoBM::create(num_disparities, block_size)?;
+    let mut stereo = StereoBM::create(num_disparities, block_size)?;
     let mut disparity = Mat::default();
     stereo.compute(&left_gray, &right_gray, &mut disparity)?;
 

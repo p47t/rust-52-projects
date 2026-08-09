@@ -75,7 +75,7 @@ jobs:
                   components: rust-src, rustfmt, clippy
 
             - name: Install system libraries
-              if: contains(fromJson('["libavformat-ffi","media-metadata-explorer","guitar-fretboard","flashcard-app","gpui-calculator","nes-apu","nes-emu"]'), matrix.project)
+              if: contains(fromJson('["libavformat-ffi","media-metadata-explorer","guitar-fretboard","flashcard-app","gpui-calculator","nes-apu","nes-emu","voice-assistant","wakeword-engine","llm-local-studio-4","depth-relief","face-detect","gesture-control","ip-camera"]'), matrix.project)
               run: |
                   sudo apt-get update
                   case "${{ matrix.project }}" in
@@ -99,6 +99,21 @@ jobs:
                       ;;
                     nes-emu)
                       sudo apt-get install -y libasound2-dev libudev-dev libx11-dev libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev
+                      ;;
+                    wakeword-engine)
+                      sudo apt-get install -y libasound2-dev
+                      ;;
+                    voice-assistant)
+                      sudo apt-get install -y libasound2-dev libvulkan-dev glslc
+                      ;;
+                    llm-local-studio-4)
+                      sudo apt-get install -y libvulkan-dev glslc
+                      ;;
+                    depth-relief|face-detect|ip-camera)
+                      sudo apt-get install -y libopencv-dev clang libclang-dev
+                      ;;
+                    gesture-control)
+                      sudo apt-get install -y libopencv-dev clang libclang-dev libxdo-dev
                       ;;
                   esac
 

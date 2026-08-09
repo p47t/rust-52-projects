@@ -5,7 +5,7 @@ use tokio::sync::watch;
 use tracing::{info, warn};
 
 use opencv::{
-    core::{AlgorithmHint, Mat, Point, Rect, Scalar, Size, Vector},
+    core::{Mat, Point, Rect, Scalar, Size, Vector},
     imgcodecs, imgproc,
     prelude::*,
     videoio,
@@ -239,24 +239,21 @@ pub fn run_capture_loop(
                 FilterConfig::Blur { kernel_size } => {
                     let mut k = *kernel_size;
                     if k % 2 == 0 { k += 1; }
-                    if imgproc::gaussian_blur(
+                    if imgproc::gaussian_blur_def(
                         &current_frame,
                         &mut next_frame,
                         Size::new(k, k),
                         0.0,
-                        0.0,
-                        opencv::core::BORDER_DEFAULT,
-                        AlgorithmHint::ALGO_HINT_DEFAULT,
                     ).is_ok() {
                         current_frame = next_frame;
                     }
                 }
                 FilterConfig::Canny { threshold1, threshold2 } => {
                     let mut gray = Mat::default();
-                    if imgproc::cvt_color(&current_frame, &mut gray, imgproc::COLOR_BGR2GRAY, 0, AlgorithmHint::ALGO_HINT_DEFAULT).is_ok() {
+                    if imgproc::cvt_color_def(&current_frame, &mut gray, imgproc::COLOR_BGR2GRAY).is_ok() {
                         let mut edges = Mat::default();
                         if imgproc::canny(&gray, &mut edges, *threshold1, *threshold2, 3, false).is_ok() {
-                            if imgproc::cvt_color(&edges, &mut next_frame, imgproc::COLOR_GRAY2BGR, 0, AlgorithmHint::ALGO_HINT_DEFAULT).is_ok() {
+                            if imgproc::cvt_color_def(&edges, &mut next_frame, imgproc::COLOR_GRAY2BGR).is_ok() {
                                 current_frame = next_frame;
                             }
                         }
@@ -264,8 +261,8 @@ pub fn run_capture_loop(
                 }
                 FilterConfig::Grayscale => {
                     let mut gray = Mat::default();
-                    if imgproc::cvt_color(&current_frame, &mut gray, imgproc::COLOR_BGR2GRAY, 0, AlgorithmHint::ALGO_HINT_DEFAULT).is_ok() {
-                        if imgproc::cvt_color(&gray, &mut next_frame, imgproc::COLOR_GRAY2BGR, 0, AlgorithmHint::ALGO_HINT_DEFAULT).is_ok() {
+                    if imgproc::cvt_color_def(&current_frame, &mut gray, imgproc::COLOR_BGR2GRAY).is_ok() {
+                        if imgproc::cvt_color_def(&gray, &mut next_frame, imgproc::COLOR_GRAY2BGR).is_ok() {
                             current_frame = next_frame;
                         }
                     }

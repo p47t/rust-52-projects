@@ -7,5 +7,5 @@ description = "3D-printable depth reliefs from photos using OpenCV DNN (MiDaS) a
 [dependencies]
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
-opencv = { path = "opencv-rust-patch", features = ["clang-runtime"] }
+opencv = { version = "0.102", features = ["clang-runtime"] }
 half = "2"

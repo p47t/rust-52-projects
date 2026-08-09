@@ -25,7 +25,6 @@ It is designed to build and run seamlessly on both **Windows (MSVC)** and **Linu
 * **`Cargo.toml`**: Configures all dependencies, crate features, and compiler options.
 * **`build.bat`**: Windows wrapper script that configures local linker, library paths, and runtime DLL paths for compiling locally.
 * **`src/main.rs`**: Core entry point containing the camera driver loop, simulated feed generator, CV processing pipeline, and Axum MJPEG streaming server.
-* **`opencv-rust-patch/`**: Local crate patch adapting bindings specifically for OpenCV 5 compatibility.
 
 ---
 

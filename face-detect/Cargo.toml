@@ -7,4 +7,4 @@ description = "Face detection using OpenCV 5 YuNet model with bounding boxes and
 [dependencies]
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
-opencv = { path = "opencv-rust-patch", features = ["clang-runtime"] }
+opencv = { version = "0.102", features = ["clang-runtime"] }

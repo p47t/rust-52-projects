@@ -11,7 +11,7 @@ chrono = { version = "0.4", features = ["clock"] }
 clap = { version = "4.6.6", features = ["derive"] }
 futures-util = "0.3"
 mime = "0.3"
-opencv = { path = "opencv-rust-patch", features = ["clang-runtime"] }
+opencv = { version = "0.102", features = ["clang-runtime"] }
 tokio = { version = "1.35", features = ["full"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }

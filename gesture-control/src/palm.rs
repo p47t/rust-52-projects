@@ -43,7 +43,7 @@ pub fn detect_mediapipe_palm(
     core::copy_make_border(&resized, &mut padded, pad_top, pad_bottom, pad_left, pad_right, core::BORDER_CONSTANT, Scalar::default())?;
     
     let mut rgb = Mat::default();
-    imgproc::cvt_color(&padded, &mut rgb, imgproc::COLOR_BGR2RGB, 0, core::AlgorithmHint::ALGO_HINT_DEFAULT)?;
+    imgproc::cvt_color_def(&padded, &mut rgb, imgproc::COLOR_BGR2RGB)?;
     
     let mut float_mat = Mat::default();
     rgb.convert_to(&mut float_mat, CV_32F, 1.0 / 255.0, 0.0)?;

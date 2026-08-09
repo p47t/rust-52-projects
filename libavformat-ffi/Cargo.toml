@@ -8,7 +8,7 @@ description = "FFI bindings for libavformat demonstrating manual, bindgen, and s
 thiserror = "1.0"
 
 [build-dependencies]
-bindgen = "0.70"
+bindgen = "0.73"
 pkg-config = "0.3"
 
 [[example]]

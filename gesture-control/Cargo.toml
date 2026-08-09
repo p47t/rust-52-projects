@@ -7,5 +7,5 @@ description = "Native, zero-overhead hand gesture OS controller in Rust using Op
 [dependencies]
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
-opencv = { path = "opencv-rust-patch", features = ["clang-runtime"] }
+opencv = { version = "0.102", features = ["clang-runtime"] }
 enigo = "0.2.0"

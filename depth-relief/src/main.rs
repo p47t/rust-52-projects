@@ -188,10 +188,7 @@ fn main() -> Result<()> {
             check_and_download_model(&cli.model)?;
 
             println!("Reading input image: {}", input_path.display());
-            let img = opencv::imgcodecs::imread(
-                &input_path.to_string_lossy(),
-                opencv::imgcodecs::IMREAD_COLOR,
-            )?;
+            let img = opencv::imgcodecs::imread(input_path, opencv::imgcodecs::IMREAD_COLOR)?;
 
             println!("Estimating depth using MiDaS ONNX model...");
             depth::estimate_depth_single(&img, &cli.model.to_string_lossy(), &post_process_opts)?
@@ -229,14 +226,8 @@ fn main() -> Result<()> {
                 left_path.display(),
                 right_path.display()
             );
-            let left_img = opencv::imgcodecs::imread(
-                &left_path.to_string_lossy(),
-                opencv::imgcodecs::IMREAD_COLOR,
-            )?;
-            let right_img = opencv::imgcodecs::imread(
-                &right_path.to_string_lossy(),
-                opencv::imgcodecs::IMREAD_COLOR,
-            )?;
+            let left_img = opencv::imgcodecs::imread(left_path, opencv::imgcodecs::IMREAD_COLOR)?;
+            let right_img = opencv::imgcodecs::imread(right_path, opencv::imgcodecs::IMREAD_COLOR)?;
 
             println!("Estimating depth (disparity) using StereoBM block matching...");
             depth::estimate_depth_stereo(
@@ -271,7 +262,7 @@ fn main() -> Result<()> {
         cli.output_depth.display()
     );
     opencv::imgcodecs::imwrite(
-        &cli.output_depth.to_string_lossy(),
+        &cli.output_depth,
         &vis_map,
         &opencv::core::Vector::new(),
     )?;
