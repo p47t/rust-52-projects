@@ -222,7 +222,7 @@ pub fn estimate_depth_single(
     }
 
     // 1. Load the ONNX model using OpenCV DNN default engine
-    let mut net = dnn::read_net_from_onnx_def(model_path)
+    let mut net = dnn::read_net_def(model_path)
         .map_err(|e| anyhow::anyhow!("Failed to load ONNX model from {}: {}", model_path, e))?;
 
     // 2. Preprocess the image

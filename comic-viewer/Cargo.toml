@@ -6,6 +6,6 @@ edition = "2021"
 [dependencies]
 iced = { version = "0.13", features = ["image"] }
 zip = "2"
-rfd = "0.14"
+rfd = "0.18"
 sevenz-rust = "0.6"
 smol = "2"

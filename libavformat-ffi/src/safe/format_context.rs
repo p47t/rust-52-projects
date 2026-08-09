@@ -190,7 +190,7 @@ impl FormatContext {
                 codec_name,
                 bit_rate: (*codecpar).bit_rate,
                 sample_rate: (*codecpar).sample_rate,
-                channels: (*codecpar).channels,
+                channels: (*codecpar).ch_layout.nb_channels,
                 width: (*codecpar).width,
                 height: (*codecpar).height,
                 avg_frame_rate_num: (*stream).avg_frame_rate.num,

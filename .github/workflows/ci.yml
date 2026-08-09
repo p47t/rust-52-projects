@@ -104,10 +104,10 @@ jobs:
                       sudo apt-get install -y libasound2-dev
                       ;;
                     voice-assistant)
-                      sudo apt-get install -y libasound2-dev libvulkan-dev glslc
+                      sudo apt-get install -y libasound2-dev libvulkan-dev glslc spirv-headers
                       ;;
                     llm-local-studio-4)
-                      sudo apt-get install -y libvulkan-dev glslc
+                      sudo apt-get install -y libvulkan-dev glslc spirv-headers
                       ;;
                     depth-relief|face-detect|ip-camera)
                       sudo apt-get install -y libopencv-dev clang libclang-dev
