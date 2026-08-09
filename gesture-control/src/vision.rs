@@ -297,6 +297,7 @@ pub fn run_vision_loop(
         score: f32,
         center: Point,
         left_votes: i32,
+        is_left_hand: bool,
         missed_frames: usize,
     }
     let mut hand_trackers: Vec<TrackedHand> = Vec::new();
@@ -345,11 +346,17 @@ pub fn run_vision_loop(
             let mut best_idx = None;
             let mut best_dist = 400.0f32; // Increased to 400px to maintain tracking during fast hand sweeps
             
-            for (i, (kps, _score, _is_left)) in raw_kps.iter().enumerate() {
+            for (i, (kps, _score, is_left)) in raw_kps.iter().enumerate() {
                 if matched_raw[i] { continue; }
                 let dx = (kps[0].x - tracker.center.x) as f32;
                 let dy = (kps[0].y - tracker.center.y) as f32;
-                let dist = (dx*dx + dy*dy).sqrt();
+                let mut dist = (dx*dx + dy*dy).sqrt();
+                
+                // Huge penalty for matching opposite handedness to prevent trackers from crossing paths and stealing each other
+                if *is_left != tracker.is_left_hand {
+                    dist += 1000.0;
+                }
+                
                 if dist < best_dist {
                     best_dist = dist;
                     best_idx = Some(i);
@@ -372,6 +379,14 @@ pub fn run_vision_loop(
                 } else {
                     tracker.left_votes = (tracker.left_votes - 1).max(-30);
                 }
+                
+                // Hysteresis: only flip the actual handedness state if there's overwhelming conviction.
+                // This completely prevents flickering if the AI confidence oscillates.
+                if tracker.left_votes >= 20 {
+                    tracker.is_left_hand = true;
+                } else if tracker.left_votes <= -20 {
+                    tracker.is_left_hand = false;
+                }
                 new_trackers.push(tracker);
             } else {
                 // Hand was lost this frame
@@ -390,6 +405,7 @@ pub fn run_vision_loop(
                     score: *score,
                     center: kps[0],
                     left_votes: if *is_left { 2 } else { -2 },
+                    is_left_hand: *is_left,
                     missed_frames: 0,
                 });
             }
@@ -400,8 +416,7 @@ pub fn run_vision_loop(
         // Build all_kps from active trackers
         let mut all_kps = Vec::new();
         for tracker in &hand_trackers {
-            let is_left_hand = tracker.left_votes > 0;
-            all_kps.push((tracker.keypoints.clone(), tracker.score, is_left_hand));
+            all_kps.push((tracker.keypoints.clone(), tracker.score, tracker.is_left_hand));
         }
 
         // Sort hands by score descending so the most confident hand is primary
