@@ -8,6 +8,7 @@ description = "Cross-platform IP Camera and video processing server in Rust usin
 anyhow = "1"
 axum = { version = "0.7", features = ["macros"] }
 chrono = { version = "0.4", features = ["clock"] }
+clap = { version = "4.6.6", features = ["derive"] }
 futures-util = "0.3"
 mime = "0.3"
 opencv = { path = "opencv-rust-patch", features = ["clang-runtime"] }

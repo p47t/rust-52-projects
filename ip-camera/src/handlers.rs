@@ -26,11 +26,13 @@ pub async fn stream_handler(State(state): State<AppState>) -> impl IntoResponse 
     let frame_state = state.frame_state.clone();
 
     // Build a stream using `futures_util::stream::unfold`.
-    // It remains asleep on `rx.changed()` and wakes up only when a new frame is ready.
-    let stream = stream::unfold((rx, frame_state), move |(mut rx, frame_state)| async move {
-        if rx.changed().await.is_err() {
-            // Sender dropped, end stream.
-            return None;
+    // It yields the first frame immediately, then waits on `rx.changed()` for subsequent frames.
+    let stream = stream::unfold((true, rx, frame_state), move |(is_first, mut rx, frame_state)| async move {
+        if !is_first {
+            if rx.changed().await.is_err() {
+                // Sender dropped, end stream.
+                return None;
+            }
         }
 
         // Retrieve the latest JPEG bytes from the shared memory.
@@ -41,7 +43,7 @@ pub async fn stream_handler(State(state): State<AppState>) -> impl IntoResponse 
 
         if jpeg_bytes.is_empty() {
             // Return empty chunk to keep stream alive.
-            return Some((Ok::<Bytes, std::io::Error>(Bytes::new()), (rx, frame_state)));
+            return Some((Ok::<Bytes, std::io::Error>(Bytes::new()), (false, rx, frame_state)));
         }
 
         // Construct the boundary multipart packet.
@@ -56,7 +58,7 @@ pub async fn stream_handler(State(state): State<AppState>) -> impl IntoResponse 
 
         Some((
             Ok::<Bytes, std::io::Error>(Bytes::from(body_bytes)),
-            (rx, frame_state),
+            (false, rx, frame_state),
         ))
     });
 

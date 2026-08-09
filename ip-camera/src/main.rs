@@ -4,6 +4,8 @@
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 
+use clap::Parser;
+
 use axum::{routing::get, Router};
 use tokio::sync::watch;
 use tracing::{error, info};
@@ -21,9 +23,28 @@ mod template;
 
 use handlers::{index_handler, stream_handler};
 use state::AppState;
+use camera::FilterConfig;
+
+#[derive(Parser, Debug)]
+#[command(author, version, about, long_about = None)]
+struct Args {
+    /// List available cameras and exit
+    #[arg(short, long)]
+    list: bool,
+
+    /// Camera index to use
+    #[arg(short, long, default_value_t = 0)]
+    camera_index: i32,
+
+    /// Filters to apply. Format: blur:kernel, canny:t1:t2, grayscale, invert.
+    /// Can be specified multiple times.
+    #[arg(short, long)]
+    filter: Vec<FilterConfig>,
+}
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    let args = Args::parse();
     // Initialize tracing framework for logging.
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -33,6 +54,19 @@ async fn main() -> anyhow::Result<()> {
         .init();
 
     info!("Starting Rust IP Camera and video processing server...");
+
+    if args.list {
+        let cameras = camera::list_cameras()?;
+        if cameras.is_empty() {
+            println!("No cameras found.");
+        } else {
+            println!("Available cameras:");
+            for cam in cameras {
+                println!("  - Camera {}", cam);
+            }
+        }
+        return Ok(());
+    }
 
     // Create a default initial frame (a nice blue-gray blank screen) to avoid crashes.
     let mut initial_mat = Mat::new_rows_cols_with_default(
@@ -66,9 +100,10 @@ async fn main() -> anyhow::Result<()> {
 
     // Spawn the hardware video capture loop inside an asynchronous blocking task
     // to isolate raw hardware operations from the web server thread.
-    let camera_index = 0; // Default camera ID
+    let camera_index = args.camera_index;
+    let filters = args.filter.clone();
     tokio::task::spawn_blocking(move || {
-        if let Err(e) = camera::run_capture_loop(camera_index, frame_state_clone, watch_tx) {
+        if let Err(e) = camera::run_capture_loop(camera_index, filters, frame_state_clone, watch_tx) {
             error!("Capture loop exited with error: {:?}", e);
         }
     });
