@@ -337,43 +337,41 @@ pub fn run_vision_loop(
             }
         }
         
-        // Temporal Tracking: Match raw detections to history to prevent flickering/disappearing
+        // Temporal Tracking: Match raw detections to history using greedy distance assignment
         let mut new_trackers: Vec<TrackedHand> = Vec::new();
         let mut matched_raw = vec![false; raw_kps.len()];
+        let mut matched_tracker = vec![false; hand_trackers.len()];
         
-        for mut tracker in hand_trackers.drain(..) {
-            // Find closest raw detection
-            let mut best_idx = None;
-            let mut best_dist = 400.0f32; // Increased to 400px to maintain tracking during fast hand sweeps
-            
-            for (i, (kps, _score, is_left)) in raw_kps.iter().enumerate() {
-                if matched_raw[i] { continue; }
+        // Build all possible pairs of (tracker_idx, raw_idx, distance)
+        let mut pairs = Vec::new();
+        for (t_idx, tracker) in hand_trackers.iter().enumerate() {
+            for (r_idx, (kps, _score, _is_left)) in raw_kps.iter().enumerate() {
                 let dx = (kps[0].x - tracker.center.x) as f32;
                 let dy = (kps[0].y - tracker.center.y) as f32;
-                let mut dist = (dx*dx + dy*dy).sqrt();
-                
-                // Huge penalty for matching opposite handedness to prevent trackers from crossing paths and stealing each other
-                if *is_left != tracker.is_left_hand {
-                    dist += 1000.0;
-                }
-                
-                if dist < best_dist {
-                    best_dist = dist;
-                    best_idx = Some(i);
-                }
+                let dist = (dx*dx + dy*dy).sqrt();
+                pairs.push((t_idx, r_idx, dist));
             }
-            
-            if let Some(idx) = best_idx {
-                // Update tracker with new detection
-                matched_raw[idx] = true;
-                let (kps, score, is_left) = &raw_kps[idx];
+        }
+        
+        // Sort pairs by distance (closest first)
+        pairs.sort_by(|a, b| a.2.partial_cmp(&b.2).unwrap());
+        
+        // Assign greedily
+        for (t_idx, r_idx, dist) in pairs {
+            if dist > 400.0 { continue; } // Maximum tracking distance
+            if !matched_tracker[t_idx] && !matched_raw[r_idx] {
+                matched_tracker[t_idx] = true;
+                matched_raw[r_idx] = true;
+                
+                let mut tracker = hand_trackers[t_idx].clone();
+                let (kps, score, is_left) = &raw_kps[r_idx];
+                
                 tracker.keypoints = kps.clone();
                 tracker.score = *score;
                 tracker.center = kps[0];
                 tracker.missed_frames = 0;
                 
                 // Voting system: heavily smooth handedness. 
-                // Bounds increased to 30 to require ~1 second of sustained opposite detections to switch.
                 if *is_left {
                     tracker.left_votes = (tracker.left_votes + 1).min(30);
                 } else {
@@ -381,18 +379,21 @@ pub fn run_vision_loop(
                 }
                 
                 // Hysteresis: only flip the actual handedness state if there's overwhelming conviction.
-                // This completely prevents flickering if the AI confidence oscillates.
                 if tracker.left_votes >= 20 {
                     tracker.is_left_hand = true;
                 } else if tracker.left_votes <= -20 {
                     tracker.is_left_hand = false;
                 }
                 new_trackers.push(tracker);
-            } else {
-                // Hand was lost this frame
+            }
+        }
+        
+        // Handle unmatched trackers (missed frames)
+        for (t_idx, tracker) in hand_trackers.iter_mut().enumerate() {
+            if !matched_tracker[t_idx] {
                 tracker.missed_frames += 1;
                 if tracker.missed_frames < 5 {
-                    new_trackers.push(tracker);
+                    new_trackers.push(tracker.clone());
                 }
             }
         }
@@ -895,6 +896,135 @@ mod tests {
         opencv::core::flip(&img, &mut left_hand_img, 1)?;
         evaluate(&mut net, &left_hand_img)?;
         
+        Ok(())
+    }
+    
+    #[test]
+    fn test_video_one_hand_flipping() -> Result<()> {
+        use opencv::videoio::{VideoCapture, CAP_ANY};
+        use opencv::core::Point;
+        let mut cap = VideoCapture::from_file("test_assets/one-hand-flipping.mp4", CAP_ANY)?;
+        assert!(cap.is_opened()?, "Failed to open one-hand-flipping.mp4");
+        
+        let mut handpose_net = dnn::read_net_def("models/handpose_estimation_mediapipe_2023feb.onnx")?;
+        let mut palm_net = dnn::read_net_def("models/palm_detection_mediapipe_2023feb.onnx")?;
+        
+        // Tracking state
+        #[derive(Clone)]
+        struct TrackedHand {
+            keypoints: Vec<Point>,
+            score: f32,
+            center: Point,
+            left_votes: i32,
+            is_left_hand: bool,
+            missed_frames: usize,
+        }
+        let mut hand_trackers: Vec<TrackedHand> = Vec::new();
+
+        let mut frame = Mat::default();
+        let mut frame_count = 0;
+        let mut max_trackers = 0;
+
+        loop {
+            cap.read(&mut frame)?;
+            if frame.empty() { break; }
+            frame_count += 1;
+
+            let mut raw_kps = Vec::new();
+            if let Ok(palms) = crate::palm::detect_mediapipe_palm(&mut palm_net, &frame, 0.65) {
+                for palm in palms {
+                    if let Ok(Some(pose)) = super::detect_mediapipe_handpose(&mut handpose_net, &frame, &palm) {
+                        if pose.keypoints.len() == 21 && pose.score > 0.75 {
+                            raw_kps.push((pose.keypoints, pose.score, pose.is_left_hand));
+                        }
+                    }
+                }
+            }
+
+            let mut new_trackers: Vec<TrackedHand> = Vec::new();
+            let mut matched_raw = vec![false; raw_kps.len()];
+            let mut matched_tracker = vec![false; hand_trackers.len()];
+            
+            let mut pairs = Vec::new();
+            for (t_idx, tracker) in hand_trackers.iter().enumerate() {
+                for (r_idx, (kps, _score, _is_left)) in raw_kps.iter().enumerate() {
+                    let dx = (kps[0].x - tracker.center.x) as f32;
+                    let dy = (kps[0].y - tracker.center.y) as f32;
+                    let dist = (dx*dx + dy*dy).sqrt();
+                    pairs.push((t_idx, r_idx, dist));
+                }
+            }
+            
+            pairs.sort_by(|a, b| a.2.partial_cmp(&b.2).unwrap());
+            
+            for (t_idx, r_idx, dist) in pairs {
+                if dist > 400.0 { continue; }
+                if !matched_tracker[t_idx] && !matched_raw[r_idx] {
+                    matched_tracker[t_idx] = true;
+                    matched_raw[r_idx] = true;
+                    
+                    let mut tracker = hand_trackers[t_idx].clone();
+                    let (kps, score, is_left) = &raw_kps[r_idx];
+                    
+                    tracker.keypoints = kps.clone();
+                    tracker.score = *score;
+                    tracker.center = kps[0];
+                    tracker.missed_frames = 0;
+                    
+                    if *is_left {
+                        tracker.left_votes = (tracker.left_votes + 1).min(30);
+                    } else {
+                        tracker.left_votes = (tracker.left_votes - 1).max(-30);
+                    }
+                    
+                    if tracker.left_votes >= 20 {
+                        tracker.is_left_hand = true;
+                    } else if tracker.left_votes <= -20 {
+                        tracker.is_left_hand = false;
+                    }
+                    new_trackers.push(tracker);
+                }
+            }
+            
+            for (t_idx, tracker) in hand_trackers.iter_mut().enumerate() {
+                if !matched_tracker[t_idx] {
+                    tracker.missed_frames += 1;
+                    if tracker.missed_frames < 5 {
+                        new_trackers.push(tracker.clone());
+                    }
+                }
+            }
+            
+            for (i, (kps, score, is_left)) in raw_kps.iter().enumerate() {
+                if !matched_raw[i] {
+                    new_trackers.push(TrackedHand {
+                        keypoints: kps.clone(),
+                        score: *score,
+                        center: kps[0],
+                        left_votes: if *is_left { 2 } else { -2 },
+                        is_left_hand: *is_left,
+                        missed_frames: 0,
+                    });
+                }
+            }
+            
+            hand_trackers = new_trackers;
+            max_trackers = max_trackers.max(hand_trackers.len());
+            
+            // Print the state
+            if !hand_trackers.is_empty() {
+                let mut state_str = format!("Frame {}: ", frame_count);
+                for t in &hand_trackers {
+                    state_str.push_str(&format!("[{} (votes: {}, missed: {})] ", if t.is_left_hand { "L" } else { "R" }, t.left_votes, t.missed_frames));
+                }
+                println!("{}", state_str);
+            }
+        }
+        
+        println!("Max simultaneous trackers: {}", max_trackers);
+        // We assert that the system never spawned a second conflicting tracker at the same time!
+        // The user says there is only one physical hand in the video.
+        assert!(max_trackers <= 1, "Failed: Tracking system spawned multiple trackers for a single hand!");
         Ok(())
     }
 }
