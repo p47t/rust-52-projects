@@ -343,7 +343,7 @@ pub fn run_vision_loop(
         for mut tracker in hand_trackers.drain(..) {
             // Find closest raw detection
             let mut best_idx = None;
-            let mut best_dist = 150.0f32; // Maximum pixel distance to match a hand across frames
+            let mut best_dist = 400.0f32; // Increased to 400px to maintain tracking during fast hand sweeps
             
             for (i, (kps, _score, _is_left)) in raw_kps.iter().enumerate() {
                 if matched_raw[i] { continue; }
@@ -365,11 +365,12 @@ pub fn run_vision_loop(
                 tracker.center = kps[0];
                 tracker.missed_frames = 0;
                 
-                // Voting system to prevent handedness flickering
+                // Voting system: heavily smooth handedness. 
+                // Bounds increased to 30 to require ~1 second of sustained opposite detections to switch.
                 if *is_left {
-                    tracker.left_votes = (tracker.left_votes + 1).min(10);
+                    tracker.left_votes = (tracker.left_votes + 1).min(30);
                 } else {
-                    tracker.left_votes = (tracker.left_votes - 1).max(-10);
+                    tracker.left_votes = (tracker.left_votes - 1).max(-30);
                 }
                 new_trackers.push(tracker);
             } else {
@@ -388,7 +389,7 @@ pub fn run_vision_loop(
                     keypoints: kps.clone(),
                     score: *score,
                     center: kps[0],
-                    left_votes: if *is_left { 5 } else { -5 },
+                    left_votes: if *is_left { 2 } else { -2 },
                     missed_frames: 0,
                 });
             }
