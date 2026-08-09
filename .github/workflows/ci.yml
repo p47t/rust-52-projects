@@ -149,6 +149,11 @@ jobs:
                     exit 1
                   fi
 
+            - name: Ensure target deps directories exist for llama-cpp-sys-4
+              if: contains(fromJson('["voice-assistant","llm-local-studio-4"]'), matrix.project)
+              working-directory: ${{ matrix.project }}
+              run: mkdir -p target/debug/deps target/release/deps
+
             - name: Check formatting
               working-directory: ${{ matrix.project }}
               run: cargo fmt -- --check
