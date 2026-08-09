@@ -290,6 +290,17 @@ pub fn run_vision_loop(
     // Gesture Debouncing History
     let mut finger_history: std::collections::VecDeque<usize> = std::collections::VecDeque::with_capacity(10);
 
+    // Temporal tracking state
+    #[derive(Clone)]
+    struct TrackedHand {
+        keypoints: Vec<Point>,
+        score: f32,
+        center: Point,
+        left_votes: i32,
+        missed_frames: usize,
+    }
+    let mut hand_trackers: Vec<TrackedHand> = Vec::new();
+
     println!("Starting vision processing loop...");
 
     loop {
@@ -313,16 +324,83 @@ pub fn run_vision_loop(
             (0.65, 0.75, 10)
         };
 
-        let mut all_kps = Vec::new();
+        let mut raw_kps = Vec::new();
 
         if let Ok(palms) = crate::palm::detect_mediapipe_palm(&mut palm_net, &frame, palm_conf_threshold) {
             for palm in palms {
                 if let Ok(Some(pose)) = detect_mediapipe_handpose(&mut handpose_net, &frame, &palm) {
                     if pose.keypoints.len() == 21 && pose.score > pose_conf_threshold {
-                        all_kps.push((pose.keypoints, pose.score, pose.is_left_hand));
+                        raw_kps.push((pose.keypoints, pose.score, pose.is_left_hand));
                     }
                 }
             }
+        }
+        
+        // Temporal Tracking: Match raw detections to history to prevent flickering/disappearing
+        let mut new_trackers: Vec<TrackedHand> = Vec::new();
+        let mut matched_raw = vec![false; raw_kps.len()];
+        
+        for mut tracker in hand_trackers.drain(..) {
+            // Find closest raw detection
+            let mut best_idx = None;
+            let mut best_dist = 150.0f32; // Maximum pixel distance to match a hand across frames
+            
+            for (i, (kps, _score, _is_left)) in raw_kps.iter().enumerate() {
+                if matched_raw[i] { continue; }
+                let dx = (kps[0].x - tracker.center.x) as f32;
+                let dy = (kps[0].y - tracker.center.y) as f32;
+                let dist = (dx*dx + dy*dy).sqrt();
+                if dist < best_dist {
+                    best_dist = dist;
+                    best_idx = Some(i);
+                }
+            }
+            
+            if let Some(idx) = best_idx {
+                // Update tracker with new detection
+                matched_raw[idx] = true;
+                let (kps, score, is_left) = &raw_kps[idx];
+                tracker.keypoints = kps.clone();
+                tracker.score = *score;
+                tracker.center = kps[0];
+                tracker.missed_frames = 0;
+                
+                // Voting system to prevent handedness flickering
+                if *is_left {
+                    tracker.left_votes = (tracker.left_votes + 1).min(10);
+                } else {
+                    tracker.left_votes = (tracker.left_votes - 1).max(-10);
+                }
+                new_trackers.push(tracker);
+            } else {
+                // Hand was lost this frame
+                tracker.missed_frames += 1;
+                if tracker.missed_frames < 5 {
+                    new_trackers.push(tracker);
+                }
+            }
+        }
+        
+        // Create new trackers for unmatched raw detections
+        for (i, (kps, score, is_left)) in raw_kps.iter().enumerate() {
+            if !matched_raw[i] {
+                new_trackers.push(TrackedHand {
+                    keypoints: kps.clone(),
+                    score: *score,
+                    center: kps[0],
+                    left_votes: if *is_left { 5 } else { -5 },
+                    missed_frames: 0,
+                });
+            }
+        }
+        
+        hand_trackers = new_trackers;
+        
+        // Build all_kps from active trackers
+        let mut all_kps = Vec::new();
+        for tracker in &hand_trackers {
+            let is_left_hand = tracker.left_votes > 0;
+            all_kps.push((tracker.keypoints.clone(), tracker.score, is_left_hand));
         }
 
         // Sort hands by score descending so the most confident hand is primary
